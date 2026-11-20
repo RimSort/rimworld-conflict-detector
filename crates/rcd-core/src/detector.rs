@@ -28,8 +28,8 @@ impl Engine {
         metadata: ReportMetadata,
         progress: Option<&ProgressFn>,
     ) -> Report {
-        let mut all_conflicts = Vec::new();
-        let mut all_diagnostics = Vec::new();
+        let mut all_conflicts: Option<Vec<Conflict>> = None;
+        let mut all_diagnostics: Option<Vec<Diagnostic>> = None;
 
         for (i, detector) in self.detectors.iter().enumerate() {
             if let Some(progress) = progress {
@@ -37,9 +37,22 @@ impl Engine {
             }
 
             let (conflicts, diagnostics) = detector.analyze(mods, order);
-            all_conflicts.extend(conflicts);
-            all_diagnostics.extend(diagnostics);
+            if !conflicts.is_empty() {
+                match &mut all_conflicts {
+                    Some(existing) => existing.extend(conflicts),
+                    None => all_conflicts = Some(conflicts),
+                }
+            }
+            if !diagnostics.is_empty() {
+                match &mut all_diagnostics {
+                    Some(existing) => existing.extend(diagnostics),
+                    None => all_diagnostics = Some(diagnostics),
+                }
+            }
         }
+
+        let all_conflicts = all_conflicts.unwrap_or_default();
+        let mut all_diagnostics = all_diagnostics.unwrap_or_default();
 
         // Validate load order against declared constraints
         if let Some(order) = order {
@@ -61,6 +74,8 @@ mod tests {
     use super::*;
     use crate::ModSummary;
     use crate::conflict::*;
+    use std::sync::atomic::{AtomicPtr, Ordering};
+    use std::sync::{Arc, Mutex};
 
     struct FakeDetector {
         conflicts: Vec<Conflict>,
@@ -112,5 +127,80 @@ mod tests {
 
         let report = engine.analyze(&[], None, metadata, None);
         assert_eq!(report.conflicts.len(), 1);
+    }
+
+    #[test]
+    fn engine_reuses_first_nonempty_conflict_buffer() {
+        struct StealingDetector {
+            shared: Arc<Shared>,
+        }
+
+        struct Shared {
+            conflicts: Mutex<Option<Vec<Conflict>>>,
+            conflict_ptr: AtomicPtr<Conflict>,
+        }
+
+        impl Detector for StealingDetector {
+            fn name(&self) -> &str {
+                "stealing"
+            }
+
+            fn analyze(
+                &self,
+                _mods: &[Mod],
+                _order: Option<&LoadOrder>,
+            ) -> (Vec<Conflict>, Vec<Diagnostic>) {
+                let conflicts = self
+                    .shared
+                    .conflicts
+                    .lock()
+                    .expect("conflicts poisoned")
+                    .take()
+                    .expect("conflicts already taken");
+                self.shared
+                    .conflict_ptr
+                    .store(conflicts.as_ptr() as *mut Conflict, Ordering::SeqCst);
+                (conflicts, vec![])
+            }
+        }
+
+        let shared = Arc::new(Shared {
+            conflicts: Mutex::new(Some(vec![Conflict::Def(DefConflict {
+                target: DefTarget {
+                    def_type: "ThingDef".into(),
+                    def_name: "A".into(),
+                },
+                mods: vec![ModSummary {
+                    package_id: "mod.a".into(),
+                    name: "Mod A".into(),
+                    author: None,
+                    is_base_content: false,
+                }],
+                mechanism: DefConflictMechanism::DirectReplacement {
+                    divergent_fields: vec!["label".into()],
+                },
+                winner: None,
+                condition: None,
+            })])),
+            conflict_ptr: AtomicPtr::new(std::ptr::null_mut()),
+        });
+
+        let mut engine = Engine::new();
+        engine.add_detector(Box::new(StealingDetector {
+            shared: shared.clone(),
+        }));
+
+        let metadata = ReportMetadata {
+            timestamp: "2026-06-14T00:00:00Z".into(),
+            game_version: None,
+            order_aware: false,
+            mods_scanned: vec![],
+        };
+
+        let report = engine.analyze(&[], None, metadata, None);
+        assert_eq!(
+            report.conflicts.as_ptr(),
+            shared.conflict_ptr.load(Ordering::SeqCst) as *const Conflict
+        );
     }
 }

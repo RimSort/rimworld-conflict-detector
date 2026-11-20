@@ -80,8 +80,6 @@ impl Detector for XmlDetector {
     }
 
     fn analyze(&self, mods: &[Mod], order: Option<&LoadOrder>) -> (Vec<Conflict>, Vec<Diagnostic>) {
-        let mut all_conflicts = Vec::new();
-
         // Parallel parsing of mods — each mod's XML parsing is independent
         let parsed: Vec<_> = mods
             .par_iter()
@@ -172,7 +170,6 @@ impl Detector for XmlDetector {
         // 3. Detect direct replacement conflicts
         let (replacement_conflicts, recon_errors) =
             replacement::detect_replacements_structured(&all_mod_defs, order);
-        all_conflicts.extend(replacement_conflicts);
         for issue in recon_errors {
             all_diagnostics.push(Diagnostic {
                 affected_mod: None,
@@ -187,11 +184,12 @@ impl Detector for XmlDetector {
 
         // 4. Build replacement map for XPath conflict detection
         let replacement_map = build_replacement_map(&all_mod_defs);
+        drop(all_mod_defs);
 
         // 5. Detect XPath conflicts
         let xpath_conflicts =
             conflict::detect_xpath_conflicts(&all_mod_patches, &replacement_map, order);
-        all_conflicts.extend(xpath_conflicts);
+        let all_conflicts = merge_detector_conflicts(replacement_conflicts, xpath_conflicts);
 
         (all_conflicts, all_diagnostics)
     }
@@ -220,6 +218,31 @@ fn build_replacement_map(
     // Only keep entries with 2+ distinct mods
     map.retain(|_, mods| mods.len() >= 2);
     map
+}
+
+fn merge_detector_conflicts(
+    replacement_conflicts: Vec<Conflict>,
+    xpath_conflicts: Vec<Conflict>,
+) -> Vec<Conflict> {
+    if replacement_conflicts.is_empty() {
+        return xpath_conflicts;
+    }
+    if xpath_conflicts.is_empty() {
+        return replacement_conflicts;
+    }
+
+    if xpath_conflicts.len() > replacement_conflicts.len() {
+        let prefix_len = replacement_conflicts.len();
+        let mut conflicts = xpath_conflicts;
+        conflicts.reserve_exact(prefix_len);
+        conflicts.extend(replacement_conflicts);
+        conflicts.rotate_right(prefix_len);
+        conflicts
+    } else {
+        let mut conflicts = replacement_conflicts;
+        conflicts.extend(xpath_conflicts);
+        conflicts
+    }
 }
 
 #[cfg(test)]

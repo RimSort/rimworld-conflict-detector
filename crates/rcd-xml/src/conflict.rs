@@ -26,8 +26,6 @@ pub fn detect_xpath_conflicts(
     replacement_defs: &HashMap<(String, String), Vec<ModSummary>>,
     order: Option<&LoadOrder>,
 ) -> Vec<Conflict> {
-    let mut conflicts = Vec::new();
-
     // Flatten all patches with their mod info for cross-referencing
     let all_ops: Vec<(&ModSummary, &ParsedPatchOp)> = all_patches
         .iter()
@@ -130,9 +128,7 @@ pub fn detect_xpath_conflicts(
         })
         .collect();
 
-    for bucket in conflict_buckets {
-        conflicts.extend(bucket);
-    }
+    let mut conflicts = merge_conflict_buckets(conflict_buckets);
 
     // 2. Check for patches targeting defs that are fully replaced by another mod
     for (mod_summary, op) in &all_ops {
@@ -245,6 +241,40 @@ pub fn detect_xpath_conflicts(
     conflicts
 }
 
+fn merge_conflict_buckets(mut conflict_buckets: Vec<Vec<Conflict>>) -> Vec<Conflict> {
+    let total_len: usize = conflict_buckets.iter().map(Vec::len).sum();
+    if total_len == 0 {
+        return Vec::new();
+    }
+
+    let mut dominant_index = 0;
+    let mut dominant_len = 0;
+    for (index, bucket) in conflict_buckets.iter().enumerate() {
+        if bucket.len() > dominant_len {
+            dominant_index = index;
+            dominant_len = bucket.len();
+        }
+    }
+
+    let mut conflicts = conflict_buckets.remove(dominant_index);
+    if conflicts.capacity() < total_len {
+        conflicts.reserve_exact(total_len - conflicts.len());
+    }
+
+    let mut prefix_len = 0;
+    for bucket in conflict_buckets.drain(..dominant_index) {
+        prefix_len += bucket.len();
+        conflicts.extend(bucket);
+    }
+    conflicts.rotate_right(prefix_len);
+
+    for bucket in conflict_buckets {
+        conflicts.extend(bucket);
+    }
+
+    conflicts
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -308,6 +338,65 @@ mod tests {
     fn empty_input_produces_no_conflicts() {
         let conflicts = detect_xpath_conflicts(&[], &HashMap::new(), None);
         assert!(conflicts.is_empty());
+    }
+
+    #[test]
+    fn merge_conflict_buckets_reuses_the_dominant_buffer() {
+        fn make_conflict(tag: &str) -> Conflict {
+            Conflict::Def(DefConflict {
+                target: DefTarget {
+                    def_type: "ThingDef".into(),
+                    def_name: tag.into(),
+                },
+                mods: vec![
+                    test_mod_summary_named(&format!("{tag}.a"), &format!("{tag} A")),
+                    test_mod_summary_named(&format!("{tag}.b"), &format!("{tag} B")),
+                ],
+                mechanism: DefConflictMechanism::XPathOverlap {
+                    xpath_a: format!("/root/{tag}/a"),
+                    xpath_b: format!("/root/{tag}/b"),
+                    wildcard: false,
+                },
+                winner: None,
+                condition: None,
+            })
+        }
+
+        let prefix = vec![make_conflict("prefix")];
+        let mut dominant_bucket = Vec::with_capacity(6);
+        dominant_bucket.push(make_conflict("dominant-1"));
+        dominant_bucket.push(make_conflict("dominant-2"));
+        dominant_bucket.push(make_conflict("dominant-3"));
+        let dominant_ptr = dominant_bucket.as_ptr();
+        let suffix = vec![make_conflict("suffix-1"), make_conflict("suffix-2")];
+
+        let merged = merge_conflict_buckets(vec![
+            Vec::new(),
+            prefix,
+            Vec::new(),
+            dominant_bucket,
+            Vec::new(),
+            suffix,
+        ]);
+
+        assert_eq!(
+            merged
+                .iter()
+                .map(|conflict| match conflict {
+                    Conflict::Def(dc) => dc.target.def_name.as_str(),
+                    Conflict::Harmony(_) => panic!("expected def conflict"),
+                })
+                .collect::<Vec<_>>(),
+            vec![
+                "prefix",
+                "dominant-1",
+                "dominant-2",
+                "dominant-3",
+                "suffix-1",
+                "suffix-2",
+            ]
+        );
+        assert_eq!(merged.as_ptr(), dominant_ptr);
     }
 
     #[test]
