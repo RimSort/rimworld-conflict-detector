@@ -35,17 +35,16 @@ pub(crate) fn detect_replacements_structured(
     all_mod_defs: &[ModDefs],
     order: Option<&LoadOrder>,
 ) -> (Vec<Conflict>, Vec<crate::XmlIssue>) {
-    // Build a map: (def_type, def_name) -> Vec<(ModSummary, raw_xml)>
-    type DefEntries = Vec<(ModSummary, String)>;
-    let mut def_map: HashMap<(String, String), DefEntries> = HashMap::new();
+    // Build a map: (def_type, def_name) -> Vec<(&ModSummary, &str)>
+    type DefEntries<'a> = Vec<(&'a ModSummary, &'a str)>;
+    let mut def_map: HashMap<(&str, &str), DefEntries<'_>> = HashMap::new();
 
     for mod_defs in all_mod_defs {
         for def in &mod_defs.defs {
-            let key = (def.def_type.clone(), def.def_name.clone());
             def_map
-                .entry(key)
+                .entry((def.def_type.as_str(), def.def_name.as_str()))
                 .or_default()
-                .push((mod_defs.mod_summary.clone(), def.raw_xml.clone()));
+                .push((&mod_defs.mod_summary, def.raw_xml.as_str()));
         }
     }
 
@@ -59,18 +58,17 @@ pub(crate) fn detect_replacements_structured(
 
         // Suppress false positives when a single mod provides the same def
         // from multiple folders (e.g., 1.5/Defs/ and Common/Defs/)
-        let first_pkg = &entries[0].0.package_id;
-        if entries.iter().all(|(ms, _)| ms.package_id == *first_pkg) {
+        let first_pkg = entries[0].0.package_id.as_str();
+        if entries.iter().all(|(ms, _)| ms.package_id == first_pkg) {
             continue;
         }
 
         // Normalize whitespace for comparison: collapse all runs of whitespace to a single space
+        let def_id = format!("{def_type}:{def_name}");
         let errors_before_normalization = errors.len();
         let normalized: Vec<String> = entries
             .iter()
-            .map(|(_, xml)| {
-                normalize_whitespace(xml, &format!("{def_type}:{def_name}"), &mut errors)
-            })
+            .map(|(_, xml)| normalize_whitespace(xml, &def_id, &mut errors))
             .collect();
 
         // Invalid text/XML cannot establish semantic equivalence, even when
@@ -82,10 +80,9 @@ pub(crate) fn detect_replacements_structured(
         }
 
         // Find divergent fields by comparing the first entry against each subsequent one
-        let divergent_fields =
-            find_divergent_fields(entries, &format!("{def_type}:{def_name}"), &mut errors);
+        let divergent_fields = find_divergent_fields(entries, &def_id, &mut errors);
 
-        let mods: Vec<ModSummary> = entries.iter().map(|(ms, _)| ms.clone()).collect();
+        let mods: Vec<ModSummary> = entries.iter().map(|(ms, _)| (*ms).clone()).collect();
 
         let winner = order.and_then(|lo| {
             entries
@@ -97,8 +94,8 @@ pub(crate) fn detect_replacements_structured(
 
         conflicts.push(Conflict::Def(DefConflict {
             target: DefTarget {
-                def_type: def_type.clone(),
-                def_name: def_name.clone(),
+                def_type: (*def_type).to_string(),
+                def_name: (*def_name).to_string(),
             },
             mods,
             mechanism: DefConflictMechanism::DirectReplacement { divergent_fields },
@@ -192,7 +189,7 @@ fn normalize_whitespace(s: &str, def_id: &str, errors: &mut Vec<crate::XmlIssue>
 /// Finds fields that differ between def entries by doing a simple line-level comparison.
 /// Returns a list of tag names that appear to differ.
 fn find_divergent_fields(
-    entries: &[(ModSummary, String)],
+    entries: &[(&ModSummary, &str)],
     def_id: &str,
     errors: &mut Vec<crate::XmlIssue>,
 ) -> Vec<String> {
@@ -200,14 +197,14 @@ fn find_divergent_fields(
         return Vec::new();
     }
 
-    let base_normalized = normalize_whitespace(&entries[0].1, def_id, errors);
+    let base_normalized = normalize_whitespace(entries[0].1, def_id, errors);
     let mut divergent = Vec::new();
 
     for entry in &entries[1..] {
-        let other_normalized = normalize_whitespace(&entry.1, def_id, errors);
+        let other_normalized = normalize_whitespace(entry.1, def_id, errors);
         if base_normalized != other_normalized {
-            let base_attributes = extract_root_attributes(&entries[0].1, def_id, errors);
-            let other_attributes = extract_root_attributes(&entry.1, def_id, errors);
+            let base_attributes = extract_root_attributes(entries[0].1, def_id, errors);
+            let other_attributes = extract_root_attributes(entry.1, def_id, errors);
             // Canonical order: each map is ordered, but chaining the two key
             // sets is only sorted when both sides carry the same attributes.
             let mut attribute_names = base_attributes
@@ -225,12 +222,12 @@ fn find_divergent_fields(
                 }
             }
             // Simple heuristic: find top-level child tags that differ
-            let base_tags = extract_child_tags(&entries[0].1, def_id, errors);
-            let other_tags = extract_child_tags(&entry.1, def_id, errors);
+            let base_tags = extract_child_tags(entries[0].1, def_id, errors);
+            let other_tags = extract_child_tags(entry.1, def_id, errors);
 
             for tag in &base_tags {
-                let base_content = extract_tag_content(&entries[0].1, tag, def_id, errors);
-                let other_content = extract_tag_content(&entry.1, tag, def_id, errors);
+                let base_content = extract_tag_content(entries[0].1, tag, def_id, errors);
+                let other_content = extract_tag_content(entry.1, tag, def_id, errors);
                 if base_content != other_content && !divergent.contains(tag) {
                     divergent.push(tag.clone());
                 }

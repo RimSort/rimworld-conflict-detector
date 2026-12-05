@@ -172,9 +172,13 @@ pub unsafe extern "C" fn rcd_analyze(
             mods_scanned: mods.iter().map(rcd_core::ModSummary::from).collect(),
         };
 
-        let mut report = engine.analyze(&mods, load_order.as_ref(), metadata, progress_fn.as_ref());
-        // Resolution failures must reach C# consumers, not just the CLI.
-        report.diagnostics.splice(0..0, pre_diagnostics);
+        let report = engine.analyze_json(
+            &mods,
+            load_order.as_ref(),
+            metadata,
+            pre_diagnostics,
+            progress_fn.as_ref(),
+        );
 
         // Serialize report to JSON
         match serde_json::to_string(&report) {
@@ -221,10 +225,15 @@ mod tests {
         let root = TempDir::new();
         let first = make_mod(&root.path().join("first"), "Example.Mod", "One", None);
         let second = make_mod(&root.path().join("second"), "example.mod", "Two", None);
-        let reply =
-            analyze_json(serde_json::json!({"mod_paths": [first, second], "ordered": true}));
-        assert!(reply["error"].as_str().unwrap().contains("example.mod"));
-        assert!(reply.get("conflicts").is_none());
+        let reply = analyze_raw(
+            serde_json::json!({"mod_paths": [&first, &second], "ordered": true}),
+            None,
+        );
+        let expected = serde_json::json!({
+            "diagnostics": [],
+            "error": format!("Duplicate package ID example.mod: {} and {}", first.display(), second.display()),
+        });
+        assert_eq!(reply, expected.to_string());
     }
 
     #[test]
@@ -333,7 +342,7 @@ mod tests {
         assert!(!result.is_null());
         let result_str = unsafe { CStr::from_ptr(result).to_str().unwrap().to_owned() };
         unsafe { rcd_free(result) };
-        assert!(result_str.contains("error"));
+        assert_eq!(result_str, r#"{"error":"config_json is null"}"#);
     }
 
     #[test]
@@ -343,7 +352,23 @@ mod tests {
         assert!(!result.is_null());
         let result_str = unsafe { CStr::from_ptr(result).to_str().unwrap().to_owned() };
         unsafe { rcd_free(result) };
-        assert!(result_str.contains("error"));
+        assert_eq!(
+            result_str,
+            r#"{"error":"Invalid config JSON: expected ident at line 1 column 2"}"#
+        );
+    }
+
+    #[test]
+    fn invalid_utf8_returns_exact_error() {
+        let config = CString::new([0xff]).unwrap();
+        let ptr = unsafe { rcd_analyze(config.as_ptr(), None) };
+        assert!(!ptr.is_null());
+        let reply = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_owned();
+        unsafe { rcd_free(ptr) };
+        assert_eq!(
+            reply,
+            r#"{"error":"Invalid UTF-8 in config: invalid utf-8 sequence of 1 bytes from index 0"}"#
+        );
     }
 
     #[test]
@@ -357,6 +382,15 @@ mod tests {
         // Should parse as valid JSON
         let parsed: serde_json::Value = serde_json::from_str(&result_str).unwrap();
         assert_eq!(parsed["schema_version"], 3);
+        assert_eq!(parsed["metadata"]["mods_scanned"], serde_json::json!([]));
+        assert_eq!(parsed["conflicts"], serde_json::json!([]));
+        assert_eq!(parsed["diagnostics"], serde_json::json!([]));
+        assert_eq!(
+            parsed["summary"],
+            serde_json::json!({
+                "total_mods": 0, "mods_with_conflicts": 0, "conflicts_by_severity": {"error": 0, "warning": 0, "info": 0}
+            })
+        );
     }
 
     #[test]
@@ -373,13 +407,257 @@ mod tests {
         chrono::DateTime::parse_from_rfc3339(ts).expect("timestamp should be valid RFC 3339");
     }
 
+    #[test]
+    fn ffi_overlap_fixture_pins_json_bytes() {
+        let fixture =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/mods");
+        let json = analyze_raw(
+            serde_json::json!({
+                "mod_paths": [fixture.join("mod_c"), fixture.join("mod_d")],
+                "ordered": true,
+                "game_version": "1.5",
+            }),
+            None,
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let timestamp = parsed["metadata"]["timestamp"].as_str().unwrap();
+        chrono::DateTime::parse_from_rfc3339(timestamp).unwrap();
+        assert_eq!(
+            json.replacen(timestamp, "fixed", 1),
+            concat!(
+                r#"{"schema_version":3,"metadata":{"timestamp":"fixed","game_version":"1.5","order_aware":true,"mods_scanned":["#,
+                r#"{"package_id":"test.mod.c","name":"Test Mod C","author":null,"is_base_content":false},"#,
+                r#"{"package_id":"test.mod.d","name":"Test Mod D","author":null,"is_base_content":false}]},"#,
+                r#""conflicts":[{"type":"def","target":{"def_type":"ThingDef","def_name":"Steel"},"mods":["#,
+                r#"{"package_id":"test.mod.c","name":"Test Mod C","author":null,"is_base_content":false},"#,
+                r#"{"package_id":"test.mod.d","name":"Test Mod D","author":null,"is_base_content":false}],"#,
+                r#""mechanism":{"x_path_overlap":{"xpath_a":"Defs/ThingDef[defName=\"Steel\"]/statBases/MaxHitPoints","xpath_b":"Defs/ThingDef[defName=\"Steel\"]/statBases/MaxHitPoints","wildcard":false}},"#,
+                r#""winner":"test.mod.d","condition":"requires mod: Test Mod C","severity":"warning"},"#,
+                r#"{"type":"def","target":{"def_type":"ThingDef","def_name":"Steel"},"mods":["#,
+                r#"{"package_id":"test.mod.c","name":"Test Mod C","author":null,"is_base_content":false},"#,
+                r#"{"package_id":"test.mod.d","name":"Test Mod D","author":null,"is_base_content":false}],"#,
+                r#""mechanism":{"x_path_overlap":{"xpath_a":"Defs/ThingDef[defName=\"Steel\"]/statBases","xpath_b":"Defs/ThingDef[defName=\"Steel\"]/statBases/MaxHitPoints","wildcard":false}},"#,
+                r#""winner":"test.mod.d","condition":"requires mod: Test Mod C","severity":"warning"}],"#,
+                r#""diagnostics":[],"summary":{"total_mods":2,"mods_with_conflicts":2,"conflicts_by_severity":{"error":0,"warning":2,"info":0}}}"#,
+            )
+        );
+    }
+
+    #[test]
+    fn ffi_diagnostics_preserve_resolution_detector_and_order_precedence() {
+        use std::cell::RefCell;
+        thread_local! {
+            static PROGRESS: RefCell<Vec<(u32, u32, String)>> = const { RefCell::new(Vec::new()) };
+        }
+        extern "C" fn record(current: u32, total: u32, phase: *const c_char) {
+            let phase = unsafe { CStr::from_ptr(phase) }
+                .to_string_lossy()
+                .into_owned();
+            PROGRESS.with_borrow_mut(|events| events.push((current, total, phase)));
+        }
+        let root = TempDir::new();
+        let a = make_mod(root.path(), "a", "A", None);
+        let b = make_mod(root.path(), "b", "B", None);
+        std::fs::write(a.join("About/About.xml"), "<ModMetaData><packageId>a</packageId><forceLoadAfter><li>b</li></forceLoadAfter></ModMetaData>").unwrap();
+        std::fs::create_dir(a.join("Defs")).unwrap();
+        std::fs::write(
+            a.join("Defs/unnamed.xml"),
+            "<Defs><ThingDef><label>Unnamed</label></ThingDef></Defs>",
+        )
+        .unwrap();
+        std::fs::create_dir(b.join("Assemblies")).unwrap();
+        std::fs::write(b.join("Assemblies/broken.dll"), "not a DLL").unwrap();
+        let raw = analyze_raw(
+            serde_json::json!({"mod_paths": [a, b, root.path().join("missing")], "ordered": true, "extra": true}),
+            Some(record),
+        );
+        let report: rcd_core::Report = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            PROGRESS.with_borrow_mut(std::mem::take),
+            [(0, 2, "xml".into()), (1, 2, "harmony".into())]
+        );
+        assert_eq!(
+            report
+                .diagnostics
+                .iter()
+                .map(|d| d.code.as_deref().unwrap())
+                .collect::<Vec<_>>(),
+            [
+                "unknown_config_fields",
+                "about_parse_failure",
+                "xml_unnamed_defs_skipped",
+                "harmony_parse_failure",
+                "force_load_after_violation",
+            ]
+        );
+        assert!(report.has_error_diagnostics());
+        assert!(!report.has_errors());
+    }
+
+    #[test]
+    fn json_engine_preserves_mixed_rows_and_duplicates_in_both_orders() {
+        use rcd_core::{Conflict, DefConflictMechanism, Engine, LoadOrder, ModSummary};
+        let root = TempDir::new();
+        let a = make_mod(root.path(), "a", "A", None);
+        let b = make_mod(root.path(), "b", "B", None);
+        let op = |xpath: &str| {
+            format!(
+                r#"<Operation Class="PatchOperationReplace"><xpath>{xpath}</xpath></Operation>"#
+            )
+        };
+        let conditional = |xpath: &str, name: &str| {
+            format!(
+                r#"<Operation Class="PatchOperationFindMod"><mods><li>{name}</li></mods><match Class="PatchOperationReplace"><xpath>{xpath}</xpath></match></Operation>"#
+            )
+        };
+        let wild = "Defs/ThingDef/statBases";
+        let pawn = "Defs/PawnKindDef[defName='Wolf']/label";
+        for (path, ops, label) in [
+            (
+                &a,
+                vec![
+                    conditional(wild, "A first"),
+                    op(pawn),
+                    conditional(wild, "A second"),
+                    conditional(wild, "A first"),
+                    op("Defs/ThingDef[defName='Steel']/label"),
+                ],
+                "A",
+            ),
+            (
+                &b,
+                vec![
+                    conditional("Defs/ThingDef[defName='Steel']/statBases", "B first"),
+                    op(pawn),
+                    op("Defs/ThingDef[defName='Steel']/description"),
+                ],
+                "B",
+            ),
+        ] {
+            std::fs::create_dir(path.join("Patches")).unwrap();
+            std::fs::write(
+                path.join("Patches/ops.xml"),
+                format!("<Patch>{}</Patch>", ops.concat()),
+            )
+            .unwrap();
+            std::fs::create_dir(path.join("Defs")).unwrap();
+            std::fs::write(path.join("Defs/steel.xml"), format!("<Defs><ThingDef><defName>Steel</defName><label>{label}</label></ThingDef></Defs>")).unwrap();
+            std::fs::create_dir(path.join("Assemblies")).unwrap();
+            std::fs::copy(
+                concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../tests/fixtures/harmony/dlls/TestPatches.dll"
+                ),
+                path.join("Assemblies/TestPatches.dll"),
+            )
+            .unwrap();
+        }
+        let mut mods = [a, b].map(|path| {
+            let mut m = rcd_core::about_xml::parse_about_xml(&path).unwrap();
+            m.defs_paths = vec![path.join("Defs")];
+            m.patches_paths = vec![path.join("Patches")];
+            m.assemblies_paths = vec![path.join("Assemblies")];
+            m
+        });
+        let mut engine = Engine::new();
+        engine.add_detector(Box::new(rcd_xml::XmlDetector));
+        engine.add_detector(Box::new(rcd_harmony::HarmonyDetector));
+        for (winner, condition, middle_condition) in [
+            ("b", "requires mod: A first", "requires mod: A second"),
+            ("a", "requires mod: B first", "requires mod: B first"),
+        ] {
+            let order = LoadOrder::new(mods.iter().map(|m| m.package_id.clone()).collect());
+            let metadata = rcd_core::report::ReportMetadata {
+                timestamp: "2000-01-01T00:00:00Z".into(),
+                game_version: Some("1.5".into()),
+                order_aware: true,
+                mods_scanned: mods.iter().map(ModSummary::from).collect(),
+            };
+            let owned = engine.analyze(&mods, Some(&order), metadata.clone(), None);
+            let json = engine.analyze_json(&mods, Some(&order), metadata, vec![], None);
+            assert_eq!(
+                serde_json::to_vec(&json).unwrap(),
+                serde_json::to_vec(&owned).unwrap()
+            );
+            assert_eq!(
+                serde_json::to_vec_pretty(&json).unwrap(),
+                serde_json::to_vec_pretty(&owned).unwrap()
+            );
+            assert!(json.has_errors());
+            assert!(!json.has_error_diagnostics());
+            assert_eq!(json.metadata().mods_scanned.len(), 2);
+            assert!(json.diagnostics().is_empty());
+
+            let (xml, harmony) = owned.conflicts.split_at(9);
+            let methods: Vec<_> = harmony
+                .iter()
+                .map(|c| match c {
+                    Conflict::Harmony(c) => c.target.method_name.as_str(),
+                    Conflict::Def(_) => panic!("all XML rows must precede Harmony"),
+                })
+                .collect();
+            assert_eq!(methods, ["Concat", "Format", "IsNullOrEmpty"]);
+            let defs: Vec<_> = xml
+                .iter()
+                .map(|row| match row {
+                    Conflict::Def(def) => def,
+                    Conflict::Harmony(_) => panic!("Harmony must follow all XML rows"),
+                })
+                .collect();
+            assert!(matches!(
+                defs[0].mechanism,
+                DefConflictMechanism::DirectReplacement { .. }
+            ));
+            assert_eq!(defs[1].target.def_type, "PawnKindDef");
+            assert!(matches!(
+                defs[1].mechanism,
+                DefConflictMechanism::XPathOverlap {
+                    wildcard: false,
+                    ..
+                }
+            ));
+            for (row, cond) in defs[2..5]
+                .iter()
+                .zip([condition, middle_condition, condition])
+            {
+                assert_eq!(row.target.def_name, "Steel");
+                assert!(matches!(
+                    row.mechanism,
+                    DefConflictMechanism::XPathOverlap { wildcard: true, .. }
+                ));
+                assert_eq!(row.winner.as_deref(), Some(winner));
+                assert_eq!(row.condition.as_deref(), Some(cond));
+                assert_eq!(row.mods[1].package_id, winner);
+            }
+            assert!(defs[5..8].iter().all(|def| matches!(
+                def.mechanism,
+                DefConflictMechanism::XPathOnReplacedDef { .. }
+            )));
+            assert!(matches!(
+                defs[8].mechanism,
+                DefConflictMechanism::XPathSameDefNonOverlap { .. }
+            ));
+            assert_eq!(
+                serde_json::to_value(owned.summary).unwrap(),
+                serde_json::json!({
+                    "total_mods": 2, "mods_with_conflicts": 2, "conflicts_by_severity": {"error":6, "warning":1, "info":5}
+                })
+            );
+            mods.reverse();
+        }
+    }
+
     fn analyze_json(value: serde_json::Value) -> serde_json::Value {
+        serde_json::from_str(&analyze_raw(value, None)).unwrap()
+    }
+
+    fn analyze_raw(value: serde_json::Value, progress: Option<ProgressCallback>) -> String {
         let config = CString::new(value.to_string()).unwrap();
-        let ptr = unsafe { rcd_analyze(config.as_ptr(), None) };
+        let ptr = unsafe { rcd_analyze(config.as_ptr(), progress) };
         assert!(!ptr.is_null());
         let json = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_owned();
         unsafe { rcd_free(ptr) };
-        serde_json::from_str(&json).unwrap()
+        json
     }
 
     struct TempDir(std::path::PathBuf);

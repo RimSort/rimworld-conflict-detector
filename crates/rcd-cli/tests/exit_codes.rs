@@ -1,7 +1,7 @@
 //! Process-level tests for the CLI exit-code ladder and the resolution→report
 //! diagnostics splice. These drive the real `rcd` binary (no new deps) to pin
 //! the wiring that in-process unit tests cannot reach: `process::exit` codes and
-//! the `report.diagnostics.splice(0..0, ..)` merge.
+//! the resolution-first diagnostics merge.
 
 use std::fs;
 use std::process::Command;
@@ -116,6 +116,43 @@ fn two_mod_json_contains_derived_severity_and_diagnostic_impact() {
             .iter()
             .any(|d| d["severity"] == "info" && d["analysis_incomplete"] == true)
     );
+}
+
+#[test]
+fn json_includes_wildcard_info_even_with_error_filter_in_both_orders() {
+    let root = tempfile::tempdir().unwrap();
+    let a = root.path().join("A");
+    let b = root.path().join("B");
+    for (path, id, selector) in [(&a, "a", ""), (&b, "b", "[defName=\"Steel\"]")] {
+        write_about(
+            path,
+            &format!("<ModMetaData><packageId>test.{id}</packageId></ModMetaData>"),
+        );
+        fs::create_dir_all(path.join("Patches")).unwrap();
+        fs::write(path.join("Patches/patch.xml"), format!(r#"<Patch><Operation Class="PatchOperationReplace"><xpath>Defs/ThingDef{selector}/statBases/MaxHitPoints</xpath><value><MaxHitPoints>10</MaxHitPoints></value></Operation></Patch>"#)).unwrap();
+    }
+    for (paths, first) in [([&a, &b], "test.a"), ([&b, &a], "test.b")] {
+        let out = rcd()
+            .args([
+                "scan",
+                "--format",
+                "json",
+                "--severity",
+                "error",
+                "--ordered",
+                "--mods",
+            ])
+            .args(paths)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{}", stderr_string(&out));
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["metadata"]["mods_scanned"][0]["package_id"], first);
+        let rows = report["conflicts"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["severity"], "info");
+        assert_eq!(rows[0]["mechanism"]["x_path_overlap"]["wildcard"], true);
+    }
 }
 
 /// (b) A clean single-mod scan → exit 0.

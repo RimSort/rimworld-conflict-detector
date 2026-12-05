@@ -1,5 +1,6 @@
 use crate::{ModSummary, Severity};
 use serde::{Deserialize, Serialize};
+use std::{borrow::Cow, sync::Arc};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DefTarget {
@@ -122,11 +123,7 @@ impl Conflict {
             Conflict::Def(dc) => match &dc.mechanism {
                 DefConflictMechanism::DirectReplacement { .. } => Severity::Error,
                 DefConflictMechanism::XPathOverlap { wildcard, .. } => {
-                    if *wildcard {
-                        Severity::Info
-                    } else {
-                        Severity::Warning
-                    }
+                    xpath_overlap_severity(*wildcard)
                 }
                 DefConflictMechanism::XPathOnReplacedDef { .. } => Severity::Error,
                 DefConflictMechanism::XPathSameDefNonOverlap { .. } => Severity::Info,
@@ -165,10 +162,165 @@ impl Conflict {
     }
 }
 
+fn xpath_overlap_severity(wildcard: bool) -> Severity {
+    if wildcard {
+        Severity::Info
+    } else {
+        Severity::Warning
+    }
+}
+
+/// A normalized, matchable XPath operation. Borrowed by the owned detector,
+/// shared by all results involving this operation in the JSON detector.
+#[doc(hidden)]
+pub struct XPathOverlapOp<'a> {
+    mod_summary: Cow<'a, ModSummary>,
+    xpath: Cow<'a, str>,
+    def_type: Cow<'a, str>,
+    def_name: Option<Cow<'a, str>>,
+    required_mod: Option<Cow<'a, str>>,
+    load_position: Option<usize>,
+}
+
+impl<'a> XPathOverlapOp<'a> {
+    pub fn new(
+        mod_summary: &'a ModSummary,
+        xpath: &'a str,
+        def_type: &'a str,
+        def_name: Option<&'a str>,
+        required_mod: Option<&'a str>,
+        load_position: Option<usize>,
+    ) -> Self {
+        Self {
+            mod_summary: Cow::Borrowed(mod_summary),
+            xpath: Cow::Borrowed(xpath),
+            def_type: Cow::Borrowed(def_type),
+            def_name: def_name.map(Cow::Borrowed),
+            required_mod: required_mod.map(Cow::Borrowed),
+            load_position,
+        }
+    }
+
+    pub fn into_shared(self) -> Arc<XPathOverlapOp<'static>> {
+        Arc::new(XPathOverlapOp {
+            mod_summary: Cow::Owned(self.mod_summary.into_owned()),
+            xpath: Cow::Owned(self.xpath.into_owned()),
+            def_type: Cow::Owned(self.def_type.into_owned()),
+            def_name: self.def_name.map(|name| Cow::Owned(name.into_owned())),
+            required_mod: self.required_mod.map(|id| Cow::Owned(id.into_owned())),
+            load_position: self.load_position,
+        })
+    }
+
+    pub fn conflict_with(&self, other: &XPathOverlapOp<'_>) -> Conflict {
+        let winner = self.load_position.zip(other.load_position).map(|(a, b)| {
+            let side = if a > b { self } else { other };
+            side.mod_summary.package_id.clone()
+        });
+        let condition = self
+            .required_mod
+            .as_deref()
+            .or(other.required_mod.as_deref())
+            .map(|id| format!("requires mod: {id}"));
+        Conflict::Def(DefConflict {
+            target: DefTarget {
+                def_type: self.def_type.to_string(),
+                def_name: self
+                    .def_name
+                    .as_deref()
+                    .or(other.def_name.as_deref())
+                    .unwrap_or_default()
+                    .to_owned(),
+            },
+            mods: vec![
+                self.mod_summary.as_ref().clone(),
+                other.mod_summary.as_ref().clone(),
+            ],
+            mechanism: DefConflictMechanism::XPathOverlap {
+                xpath_a: self.xpath.to_string(),
+                xpath_b: other.xpath.to_string(),
+                wildcard: self.is_wildcard() || other.is_wildcard(),
+            },
+            winner,
+            condition,
+        })
+    }
+
+    fn is_wildcard(&self) -> bool {
+        self.def_name.is_none()
+    }
+}
+
+/// Internal cross-crate adapter; not a variant of `Conflict`.
+#[doc(hidden)]
+pub struct CompactXPathOverlap([Arc<XPathOverlapOp<'static>>; 2]);
+
+impl CompactXPathOverlap {
+    pub fn new(a: &Arc<XPathOverlapOp<'static>>, b: &Arc<XPathOverlapOp<'static>>) -> Self {
+        Self([Arc::clone(a), Arc::clone(b)])
+    }
+
+    pub(crate) fn severity(&self) -> Severity {
+        xpath_overlap_severity(self.0.iter().any(|op| op.is_wildcard()))
+    }
+
+    pub(crate) fn mods(&self) -> [&ModSummary; 2] {
+        let [a, b] = &self.0;
+        [&a.mod_summary, &b.mod_summary]
+    }
+}
+
+impl Serialize for CompactXPathOverlap {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let [a, b] = &self.0;
+        // Use the existing wire implementation; at most one owned row is live here.
+        a.conflict_with(b).serialize(serializer)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::testutil::test_mod_summary;
+
+    #[test]
+    fn compact_overlap_shares_descriptors_and_chooses_second_on_equal_positions() {
+        let mut a = test_mod_summary("mod.a");
+        a.author = Some("Author \"A\"".into());
+        let b = test_mod_summary("mod.b");
+        let xpath_a = r#"Defs/ThingDef[defName="Steel"]/label"#;
+        let xpath_b = "Defs/ThingDef/label";
+        // Equal known positions cannot arise for distinct IDs in LoadOrder today,
+        // but a match with equal positions has always selected the second side.
+        let a = XPathOverlapOp::new(&a, xpath_a, "ThingDef", Some("Steel"), Some("A"), Some(2))
+            .into_shared();
+        let b =
+            XPathOverlapOp::new(&b, xpath_b, "ThingDef", None, Some("B"), Some(2)).into_shared();
+        let weak_a = std::sync::Arc::downgrade(&a);
+        let first = CompactXPathOverlap::new(&a, &b);
+        let second = CompactXPathOverlap::new(&a, &b);
+        drop(a);
+        drop(b);
+        assert_eq!(
+            weak_a.strong_count(),
+            2,
+            "both rows must retain the same descriptor"
+        );
+        let bytes = serde_json::to_vec(&first).unwrap();
+        assert_eq!(serde_json::to_vec(&second).unwrap(), bytes);
+        let decoded: Conflict = serde_json::from_slice(&bytes).unwrap();
+        let def = match &decoded {
+            Conflict::Def(def) => def,
+            Conflict::Harmony(_) => panic!("expected Def"),
+        };
+        assert_eq!(def.winner.as_deref(), Some("mod.b"));
+        assert_eq!(def.condition.as_deref(), Some("requires mod: A"));
+        assert_eq!(def.mods[0].author.as_deref(), Some("Author \"A\""));
+        assert_eq!(serde_json::to_vec(&decoded).unwrap(), bytes);
+        drop(first);
+        drop(second);
+        assert!(weak_a.upgrade().is_none());
+    }
 
     #[test]
     fn serialized_conflict_includes_derived_severity() {

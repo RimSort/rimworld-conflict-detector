@@ -71,6 +71,12 @@ mods — including an empty but valid input with no diagnostics.
 
 ### JSON Output
 
+CLI JSON scans and the FFI JSON report share XPath operation data across overlap
+findings. The CLI writes pretty JSON to stdout without building a report-sized
+string; it still collects findings before writing, so memory is not bounded.
+Human output and Rust callers using `Engine::analyze` retain the owned `Report`.
+Rust callers needing only serialization can use `Engine::analyze_json` instead.
+
 `rcd scan --format json` emits a report with `schema_version: 3`. Each conflict
 includes its Rust-derived `severity` (`error`, `warning`, or `info`). Each
 diagnostic has `analysis_incomplete`, which is true when analysis is known to
