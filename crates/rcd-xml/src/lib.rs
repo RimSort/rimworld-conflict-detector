@@ -8,6 +8,7 @@ pub mod replacement;
 pub mod xpath;
 
 use rayon::prelude::*;
+use rcd_core::report::JsonConflicts;
 use rcd_core::{
     Conflict, Detector, Diagnostic, DiagnosticSource, LoadOrder, Mod, ModSummary, Severity,
 };
@@ -80,8 +81,34 @@ impl Detector for XmlDetector {
     }
 
     fn analyze(&self, mods: &[Mod], order: Option<&LoadOrder>) -> (Vec<Conflict>, Vec<Diagnostic>) {
-        // Parallel parsing of mods — each mod's XML parsing is independent
-        let parsed: Vec<_> = mods
+        analyze_xml(mods, order, |direct, patches, replacements| {
+            let xpath = conflict::detect_xpath_conflicts(patches, replacements, order);
+            merge_detector_conflicts(direct, xpath)
+        })
+    }
+
+    fn analyze_for_json(
+        &self,
+        mods: &[Mod],
+        order: Option<&LoadOrder>,
+    ) -> (JsonConflicts, Vec<Diagnostic>) {
+        analyze_xml(mods, order, |direct, patches, replacements| {
+            conflict::detect_xpath_conflicts_for_json(direct, patches, replacements, order)
+        })
+    }
+}
+
+fn analyze_xml<R>(
+    mods: &[Mod],
+    order: Option<&LoadOrder>,
+    detect: impl FnOnce(
+        Vec<Conflict>,
+        &[(ModSummary, Vec<patch_ops::ParsedPatchOp>)],
+        &HashMap<(String, String), Vec<ModSummary>>,
+    ) -> R,
+) -> (R, Vec<Diagnostic>) {
+    // Parallel parsing of mods — each mod's XML parsing is independent
+    let parsed: Vec<_> = mods
             .par_iter()
             .map(|mod_data| {
                 let mod_summary = ModSummary::from(mod_data);
@@ -149,50 +176,46 @@ impl Detector for XmlDetector {
             })
             .collect();
 
-        // Build mod_defs and mod_patches lists from parsed results
-        let mut all_mod_defs = Vec::new();
-        let mut all_mod_patches = Vec::new();
-        let mut all_diagnostics = Vec::new();
+    // Build mod_defs and mod_patches lists from parsed results
+    let mut all_mod_defs = Vec::new();
+    let mut all_mod_patches = Vec::new();
+    let mut all_diagnostics = Vec::new();
 
-        for (mod_summary, defs, patches, diagnostics) in parsed {
-            all_mod_defs.push(replacement::ModDefs {
-                mod_summary: mod_summary.clone(),
-                defs,
-            });
+    for (mod_summary, defs, patches, diagnostics) in parsed {
+        all_mod_defs.push(replacement::ModDefs {
+            mod_summary: mod_summary.clone(),
+            defs,
+        });
 
-            if !patches.is_empty() {
-                all_mod_patches.push((mod_summary, patches));
-            }
-
-            all_diagnostics.extend(diagnostics);
+        if !patches.is_empty() {
+            all_mod_patches.push((mod_summary, patches));
         }
 
-        // 3. Detect direct replacement conflicts
-        let (replacement_conflicts, recon_errors) =
-            replacement::detect_replacements_structured(&all_mod_defs, order);
-        for issue in recon_errors {
-            all_diagnostics.push(Diagnostic {
-                affected_mod: None,
-                severity: Severity::Warning,
-                message: issue.message,
-                source: DiagnosticSource::XmlParsing,
-                analysis_incomplete: true,
-                code: issue.code,
-                params: issue.params,
-            });
-        }
-
-        // 4. Build replacement map for XPath conflict detection
-        let replacement_map = build_replacement_map(&all_mod_defs);
-        drop(all_mod_defs);
-
-        // 5. Detect XPath conflicts
-        let xpath_conflicts =
-            conflict::detect_xpath_conflicts(&all_mod_patches, &replacement_map, order);
-        let all_conflicts = merge_detector_conflicts(replacement_conflicts, xpath_conflicts);
-
-        (all_conflicts, all_diagnostics)
+        all_diagnostics.extend(diagnostics);
     }
+
+    // 3. Detect direct replacement conflicts
+    let (replacement_conflicts, recon_errors) =
+        replacement::detect_replacements_structured(&all_mod_defs, order);
+    for issue in recon_errors {
+        all_diagnostics.push(Diagnostic {
+            affected_mod: None,
+            severity: Severity::Warning,
+            message: issue.message,
+            source: DiagnosticSource::XmlParsing,
+            analysis_incomplete: true,
+            code: issue.code,
+            params: issue.params,
+        });
+    }
+
+    // 4. Build replacement map for XPath conflict detection
+    let replacement_map = build_replacement_map(&all_mod_defs);
+    drop(all_mod_defs);
+
+    // 5. Detect XPath conflicts, following the direct replacement rows.
+    let all_conflicts = detect(replacement_conflicts, &all_mod_patches, &replacement_map);
+    (all_conflicts, all_diagnostics)
 }
 
 /// Build a map of (def_type, def_name) to the mods that define it.

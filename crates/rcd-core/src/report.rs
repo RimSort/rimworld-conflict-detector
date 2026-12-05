@@ -1,7 +1,10 @@
+use crate::conflict::CompactXPathOverlap;
 use crate::diagnostic::Diagnostic;
 use crate::{Conflict, ModSummary, Severity};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, ser::SerializeSeq};
 use std::collections::HashSet;
+
+const SCHEMA_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReportMetadata {
@@ -25,7 +28,13 @@ pub struct ReportSummary {
     pub conflicts_by_severity: SeverityCounts,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+impl ReportSummary {
+    fn has_errors(&self) -> bool {
+        self.conflicts_by_severity.error > 0
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct Report {
     pub schema_version: u32,
     pub metadata: ReportMetadata,
@@ -40,51 +49,27 @@ impl Report {
         conflicts: Vec<Conflict>,
         diagnostics: Vec<Diagnostic>,
     ) -> Self {
-        let mut error_count = 0usize;
-        let mut warning_count = 0usize;
-        let mut info_count = 0usize;
-        let mut mods_with_conflicts: HashSet<String> = HashSet::new();
-
-        for conflict in &conflicts {
-            match conflict.severity() {
-                Severity::Error => error_count += 1,
-                Severity::Warning => warning_count += 1,
-                Severity::Info => info_count += 1,
-            }
-            for m in conflict.involved_mods() {
-                mods_with_conflicts.insert(m.package_id.clone());
-            }
-        }
-
-        let total_mods = metadata.mods_scanned.len();
-
-        Report {
-            schema_version: 3,
+        let summary = summarize(
+            metadata.mods_scanned.len(),
+            conflicts.iter().map(ReportRow::Owned),
+        );
+        Self {
+            schema_version: SCHEMA_VERSION,
             metadata,
-            summary: ReportSummary {
-                total_mods,
-                mods_with_conflicts: mods_with_conflicts.len(),
-                conflicts_by_severity: SeverityCounts {
-                    error: error_count,
-                    warning: warning_count,
-                    info: info_count,
-                },
-            },
             conflicts,
             diagnostics,
+            summary,
         }
     }
 
     pub fn has_errors(&self) -> bool {
-        self.summary.conflicts_by_severity.error > 0
+        self.summary.has_errors()
     }
 
     /// True if any diagnostic is Error-severity (resolution/parse failures),
     /// independent of conflict severities. Drives CLI exit code 3.
     pub fn has_error_diagnostics(&self) -> bool {
-        self.diagnostics
-            .iter()
-            .any(|d| d.severity == Severity::Error)
+        has_error_diagnostics(&self.diagnostics)
     }
 
     pub fn conflicts_at_or_above(&self, min_severity: Severity) -> Vec<&Conflict> {
@@ -93,6 +78,190 @@ impl Report {
             .filter(|c| c.severity() >= min_severity)
             .collect()
     }
+}
+
+// Both report representations serialize through this schema. Keep the
+// struct name and field order of the original derived Report serializer.
+#[derive(Serialize)]
+#[serde(rename = "Report")]
+struct ReportWire<'a, C> {
+    schema_version: u32,
+    metadata: &'a ReportMetadata,
+    conflicts: C,
+    diagnostics: &'a Vec<Diagnostic>,
+    summary: &'a ReportSummary,
+}
+
+impl Serialize for Report {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        ReportWire {
+            schema_version: self.schema_version,
+            metadata: &self.metadata,
+            conflicts: &self.conflicts,
+            diagnostics: &self.diagnostics,
+            summary: &self.summary,
+        }
+        .serialize(serializer)
+    }
+}
+
+/// An immutable scan result for serialization using the same schema as [`Report`].
+/// Obtain one from [`crate::Engine::analyze_json`]. To work with owned conflicts,
+/// use [`crate::Engine::analyze`] instead.
+pub struct JsonReport {
+    metadata: ReportMetadata,
+    conflicts: Vec<JsonConflicts>,
+    diagnostics: Vec<Diagnostic>,
+    summary: ReportSummary,
+}
+
+impl JsonReport {
+    pub(crate) fn build(
+        metadata: ReportMetadata,
+        conflicts: Vec<JsonConflicts>,
+        diagnostics: Vec<Diagnostic>,
+    ) -> Self {
+        let summary = summarize(
+            metadata.mods_scanned.len(),
+            conflicts.iter().flat_map(JsonConflicts::rows),
+        );
+        Self {
+            metadata,
+            conflicts,
+            diagnostics,
+            summary,
+        }
+    }
+
+    pub fn metadata(&self) -> &ReportMetadata {
+        &self.metadata
+    }
+
+    pub fn diagnostics(&self) -> &[Diagnostic] {
+        &self.diagnostics
+    }
+
+    pub fn has_errors(&self) -> bool {
+        self.summary.has_errors()
+    }
+
+    pub fn has_error_diagnostics(&self) -> bool {
+        has_error_diagnostics(&self.diagnostics)
+    }
+}
+
+impl Serialize for JsonReport {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        ReportWire {
+            schema_version: SCHEMA_VERSION,
+            metadata: &self.metadata,
+            conflicts: JsonRows(&self.conflicts),
+            diagnostics: &self.diagnostics,
+            summary: &self.summary,
+        }
+        .serialize(serializer)
+    }
+}
+
+/// Internal detector result, with optional compact XPath overlap buckets.
+#[doc(hidden)]
+pub struct JsonConflicts {
+    prefix: Vec<Conflict>,
+    overlaps: Vec<Vec<CompactXPathOverlap>>,
+    suffix: Vec<Conflict>,
+}
+
+impl JsonConflicts {
+    /// Keep the matcher's already-ordered overlap buckets without merging or
+    /// expanding them. Owned detection emits these same three phases in order.
+    pub fn with_xpath_overlaps(
+        prefix: Vec<Conflict>,
+        overlaps: Vec<Vec<CompactXPathOverlap>>,
+        suffix: Vec<Conflict>,
+    ) -> Self {
+        Self {
+            prefix,
+            overlaps,
+            suffix,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.prefix.len() + self.overlaps.iter().map(Vec::len).sum::<usize>() + self.suffix.len()
+    }
+
+    fn rows(&self) -> impl Iterator<Item = ReportRow<'_>> {
+        self.prefix
+            .iter()
+            .map(ReportRow::Owned)
+            .chain(self.overlaps.iter().flatten().map(ReportRow::Overlap))
+            .chain(self.suffix.iter().map(ReportRow::Owned))
+    }
+}
+
+impl From<Vec<Conflict>> for JsonConflicts {
+    fn from(conflicts: Vec<Conflict>) -> Self {
+        Self::with_xpath_overlaps(conflicts, Vec::new(), Vec::new())
+    }
+}
+
+struct JsonRows<'a>(&'a [JsonConflicts]);
+
+impl Serialize for JsonRows<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq =
+            serializer.serialize_seq(Some(self.0.iter().map(JsonConflicts::len).sum()))?;
+        for row in self.0.iter().flat_map(JsonConflicts::rows) {
+            match row {
+                ReportRow::Owned(conflict) => seq.serialize_element(conflict)?,
+                ReportRow::Overlap(overlap) => seq.serialize_element(overlap)?,
+            }
+        }
+        seq.end()
+    }
+}
+
+enum ReportRow<'a> {
+    Owned(&'a Conflict),
+    Overlap(&'a CompactXPathOverlap),
+}
+
+fn summarize<'a>(
+    total_mods: usize,
+    conflicts: impl IntoIterator<Item = ReportRow<'a>>,
+) -> ReportSummary {
+    let mut counts = SeverityCounts {
+        error: 0,
+        warning: 0,
+        info: 0,
+    };
+    let mut mods = HashSet::new();
+    for row in conflicts {
+        let severity = match row {
+            ReportRow::Owned(c) => {
+                mods.extend(c.involved_mods().into_iter().map(|m| m.package_id.as_str()));
+                c.severity()
+            }
+            ReportRow::Overlap(c) => {
+                mods.extend(c.mods().map(|m| m.package_id.as_str()));
+                c.severity()
+            }
+        };
+        match severity {
+            Severity::Error => counts.error += 1,
+            Severity::Warning => counts.warning += 1,
+            Severity::Info => counts.info += 1,
+        }
+    }
+    ReportSummary {
+        total_mods,
+        mods_with_conflicts: mods.len(),
+        conflicts_by_severity: counts,
+    }
+}
+
+fn has_error_diagnostics(diagnostics: &[Diagnostic]) -> bool {
+    diagnostics.iter().any(|d| d.severity == Severity::Error)
 }
 
 #[cfg(test)]

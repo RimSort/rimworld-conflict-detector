@@ -21,6 +21,10 @@
 - One Info finding per concrete def and mod pair for non-overlapping XPath patches, retaining unique XPath pairs.
 - A 64-level recursive patch-operation limit, with diagnostics for skipped content.
 
+### Changed
+
+- CLI JSON scans and FFI JSON reports share repeated XPath overlap operation data instead of copying it into every finding. CLI JSON scans also write pretty JSON directly to stdout without building a second report-sized string. Report schema, ordering, and exit codes are unchanged.
+
 ### Fixed
 
 - Follow a unique LoadFolders selector link to a regular file; warn as incomplete and fall back on unusable or competing selector names.

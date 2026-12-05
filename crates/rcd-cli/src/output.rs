@@ -6,10 +6,6 @@ use rcd_core::{Conflict, Report, Severity};
 
 use crate::args::GroupBy;
 
-pub fn format_json(report: &Report) -> String {
-    serde_json::to_string_pretty(report).unwrap()
-}
-
 pub fn format_mods_list(
     mods: &[rcd_core::Mod],
     diagnostics: &[rcd_core::Diagnostic],

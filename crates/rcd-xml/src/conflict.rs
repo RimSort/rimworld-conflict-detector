@@ -7,6 +7,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use rayon::prelude::*;
+use rcd_core::conflict::{CompactXPathOverlap, XPathOverlapOp};
+use rcd_core::report::JsonConflicts;
 use rcd_core::{Conflict, DefConflict, DefConflictMechanism, DefTarget, LoadOrder, ModSummary};
 
 use crate::patch_ops::ParsedPatchOp;
@@ -26,19 +28,68 @@ pub fn detect_xpath_conflicts(
     replacement_defs: &HashMap<(String, String), Vec<ModSummary>>,
     order: Option<&LoadOrder>,
 ) -> Vec<Conflict> {
-    // Flatten all patches with their mod info for cross-referencing
-    let all_ops: Vec<(&ModSummary, &ParsedPatchOp)> = all_patches
-        .iter()
-        .flat_map(|(ms, ops)| ops.iter().map(move |op| (ms, op)))
-        .collect();
+    let normalized = normalize_ops(all_patches);
+    let mut conflicts = merge_conflict_buckets(find_overlap_buckets(
+        &normalized,
+        order,
+        std::convert::identity,
+        XPathOverlapOp::conflict_with,
+    ));
+    append_other_conflicts(&mut conflicts, all_patches, &normalized, replacement_defs);
+    conflicts
+}
 
-    // 1. Check for XPath overlaps between patches from different mods.
-    //    Normalize every op once, then bucket by def_type: xpaths_overlap
-    //    requires equal Some def_types, so only ops in the same bucket can
-    //    conflict; ops with no def_type can't conflict at all.
-    let normalized: Vec<(&ModSummary, &ParsedPatchOp, NormalizedXPath)> = all_ops
+pub(crate) fn detect_xpath_conflicts_for_json(
+    replacement_conflicts: Vec<Conflict>,
+    all_patches: &[(ModSummary, Vec<ParsedPatchOp>)],
+    replacement_defs: &HashMap<(String, String), Vec<ModSummary>>,
+    order: Option<&LoadOrder>,
+) -> JsonConflicts {
+    let normalized = normalize_ops(all_patches);
+    let overlaps = find_overlap_buckets(
+        &normalized,
+        order,
+        XPathOverlapOp::into_shared,
+        CompactXPathOverlap::new,
+    );
+    let mut suffix = Vec::new();
+    append_other_conflicts(&mut suffix, all_patches, &normalized, replacement_defs);
+    JsonConflicts::with_xpath_overlaps(replacement_conflicts, overlaps, suffix)
+}
+
+type NormalizedOp<'a> = (&'a ModSummary, &'a ParsedPatchOp, NormalizedXPath);
+
+fn normalize_ops(all_patches: &[(ModSummary, Vec<ParsedPatchOp>)]) -> Vec<NormalizedOp<'_>> {
+    all_patches
         .iter()
-        .map(|(ms, op)| (*ms, *op, normalize_xpath(&op.xpath)))
+        .flat_map(|(ms, ops)| {
+            ops.iter()
+                .map(move |op| (ms, op, normalize_xpath(&op.xpath)))
+        })
+        .collect()
+}
+
+fn find_overlap_buckets<'a, D: Sync, R: Send>(
+    normalized: &'a [NormalizedOp<'_>],
+    order: Option<&LoadOrder>,
+    describe: impl Fn(XPathOverlapOp<'a>) -> D,
+    emit: impl Fn(&D, &D) -> R + Sync,
+) -> Vec<Vec<R>> {
+    // xpaths_overlap requires equal Some def_types, so ops with no def_type
+    // cannot match; all others need just one descriptor before pair traversal.
+    let descriptors: Vec<_> = normalized
+        .iter()
+        .map(|(summary, op, norm)| {
+            let def_type = norm.def_type.as_deref()?;
+            Some(describe(XPathOverlapOp::new(
+                summary,
+                &op.xpath,
+                def_type,
+                norm.def_name.as_deref(),
+                op.condition.as_ref().map(|c| c.required_mod.as_str()),
+                order.and_then(|lo| lo.position(&summary.package_id)),
+            )))
+        })
         .collect();
 
     let mut buckets: HashMap<&str, Vec<usize>> = HashMap::new();
@@ -60,80 +111,35 @@ pub fn detect_xpath_conflicts(
     // parallel. Results are concatenated in sorted-key order and the inner
     // i<j loop stays sequential, so output order matches the sequential
     // version exactly.
-    let conflict_buckets: Vec<Vec<Conflict>> = bucket_keys
+    bucket_keys
         .par_iter()
         .map(|key| {
             let indices = &buckets[key];
             let mut bucket_conflicts = Vec::new();
-            for ai in 0..indices.len() {
-                for bi in (ai + 1)..indices.len() {
-                    let (mod_a, op_a, norm_a) = &normalized[indices[ai]];
-                    let (mod_b, op_b, norm_b) = &normalized[indices[bi]];
-
-                    // Only flag conflicts between different mods
-                    if mod_a.package_id == mod_b.package_id {
-                        continue;
+            let descriptor =
+                |i: usize| descriptors[i].as_ref().expect("bucketed op has a def type");
+            for (ai, &a) in indices.iter().enumerate() {
+                let (mod_a, _, norm_a) = &normalized[a];
+                for &b in &indices[ai + 1..] {
+                    let (mod_b, _, norm_b) = &normalized[b];
+                    if mod_a.package_id != mod_b.package_id && xpaths_overlap(norm_a, norm_b) {
+                        bucket_conflicts.push(emit(descriptor(a), descriptor(b)));
                     }
-                    if !xpaths_overlap(norm_a, norm_b) {
-                        continue;
-                    }
-
-                    // Build the def target from the normalized xpaths
-                    let def_type = norm_a.def_type.clone().unwrap_or_default();
-                    let def_name = norm_a
-                        .def_name
-                        .clone()
-                        .or_else(|| norm_b.def_name.clone())
-                        .unwrap_or_default();
-
-                    // Determine winner by load order if available
-                    let winner = order.and_then(|lo| {
-                        let pos_a = lo.position(&mod_a.package_id);
-                        let pos_b = lo.position(&mod_b.package_id);
-                        match (pos_a, pos_b) {
-                            (Some(pa), Some(pb)) => {
-                                if pa > pb {
-                                    Some(mod_a.package_id.clone())
-                                } else {
-                                    Some(mod_b.package_id.clone())
-                                }
-                            }
-                            _ => None,
-                        }
-                    });
-
-                    // Build condition string from either op's condition
-                    let condition = op_a
-                        .condition
-                        .as_ref()
-                        .or(op_b.condition.as_ref())
-                        .map(|c| format!("requires mod: {}", c.required_mod));
-
-                    let wildcard = norm_a.def_name.is_none() || norm_b.def_name.is_none();
-
-                    bucket_conflicts.push(Conflict::Def(DefConflict {
-                        target: DefTarget { def_type, def_name },
-                        mods: vec![(**mod_a).clone(), (**mod_b).clone()],
-                        mechanism: DefConflictMechanism::XPathOverlap {
-                            xpath_a: op_a.xpath.clone(),
-                            xpath_b: op_b.xpath.clone(),
-                            wildcard,
-                        },
-                        winner,
-                        condition,
-                    }));
                 }
             }
             bucket_conflicts
         })
-        .collect();
+        .collect()
+}
 
-    let mut conflicts = merge_conflict_buckets(conflict_buckets);
-
+fn append_other_conflicts(
+    conflicts: &mut Vec<Conflict>,
+    all_patches: &[(ModSummary, Vec<ParsedPatchOp>)],
+    normalized: &[NormalizedOp<'_>],
+    replacement_defs: &HashMap<(String, String), Vec<ModSummary>>,
+) {
     // 2. Check for patches targeting defs that are fully replaced by another mod
-    for (mod_summary, op) in &all_ops {
-        let norm = normalize_xpath(&op.xpath);
-
+    for (mod_summary, op, norm) in normalized {
         if let (Some(def_type), Some(def_name)) = (&norm.def_type, &norm.def_name) {
             let key = (def_type.clone(), def_name.clone());
 
@@ -237,8 +243,6 @@ pub fn detect_xpath_conflicts(
             condition: None,
         }));
     }
-
-    conflicts
 }
 
 fn merge_conflict_buckets(mut conflict_buckets: Vec<Vec<Conflict>>) -> Vec<Conflict> {
@@ -517,6 +521,74 @@ mod tests {
         let elapsed = start.elapsed();
         eprintln!("6000 ops -> {} conflicts in {:?}", conflicts.len(), elapsed);
         assert!(elapsed.as_secs() < 5, "regression: took {:?}", elapsed);
+    }
+
+    #[test]
+    fn owned_mixed_overlap_keeps_side_order_condition_and_winner() {
+        let wild = "Defs/ThingDef/statBases";
+        let concrete = r#"Defs/ThingDef[defName="Steel"]/statBases/MaxHitPoints"#;
+        let op = |xpath: &str, required_mod: &str| ParsedPatchOp {
+            op_type: PatchOpType::Replace,
+            xpath: xpath.into(),
+            source_file: "P.xml".into(),
+            condition: Some(PatchCondition {
+                required_mod: required_mod.into(),
+            }),
+        };
+        let mut patches = [
+            (
+                test_mod_summary_named("a", "Mod A"),
+                vec![op(wild, "First")],
+            ),
+            (
+                test_mod_summary_named("b", "Mod B"),
+                vec![op(concrete, "Second")],
+            ),
+        ];
+        let later_a = LoadOrder::new(vec!["b".into(), "a".into(), "b".into()]);
+        let later_b = LoadOrder::new(vec!["a".into(), "b".into()]);
+        let partial = LoadOrder::new(vec!["a".into()]);
+        let neither = LoadOrder::new(vec!["other".into()]);
+        for (order, winner) in [
+            (Some(&later_a), Some("a")),
+            (Some(&later_b), Some("b")),
+            (Some(&partial), None),
+            (Some(&neither), None),
+            (None, None),
+        ] {
+            for (ids, paths, condition) in [
+                (["a", "b"], (wild, concrete), "requires mod: First"),
+                (["b", "a"], (concrete, wild), "requires mod: Second"),
+            ] {
+                let conflicts = detect_xpath_conflicts(&patches, &HashMap::new(), order);
+                assert_eq!(conflicts.len(), 1);
+                // Intentionally exhaustive: a new public Conflict variant breaks Rust callers.
+                let def = match &conflicts[0] {
+                    Conflict::Def(def) => def,
+                    Conflict::Harmony(_) => panic!("expected an owned Def conflict"),
+                };
+                assert_eq!(
+                    (&*def.target.def_type, &*def.target.def_name),
+                    ("ThingDef", "Steel")
+                );
+                assert_eq!(conflicts[0].severity(), rcd_core::Severity::Info);
+                assert_eq!(
+                    def.mods
+                        .iter()
+                        .map(|m| m.package_id.as_str())
+                        .collect::<Vec<_>>(),
+                    ids
+                );
+                assert!(
+                    matches!(&def.mechanism, DefConflictMechanism::XPathOverlap {
+                    xpath_a, xpath_b, wildcard: true
+                } if (xpath_a.as_str(), xpath_b.as_str()) == paths)
+                );
+                assert_eq!(def.winner.as_deref(), winner);
+                assert_eq!(def.condition.as_deref(), Some(condition));
+                patches.reverse();
+            }
+        }
     }
 
     #[test]

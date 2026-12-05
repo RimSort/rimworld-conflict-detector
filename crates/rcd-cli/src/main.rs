@@ -2,11 +2,11 @@ mod args;
 mod output;
 mod resolve;
 
-use std::io::IsTerminal;
+use std::io::{self, BufWriter, IsTerminal, Write};
 
 use args::{Cli, Commands, MinSeverity, OutputFormat};
 use clap::Parser;
-use rcd_core::report::ReportMetadata;
+use rcd_core::report::{JsonReport, ReportMetadata};
 use rcd_core::{Engine, Severity};
 
 fn main() {
@@ -105,13 +105,6 @@ fn run_scan(
             .collect(),
     };
 
-    let mut report = engine.analyze(&resolved.mods, resolved.load_order.as_ref(), metadata, None);
-
-    // Merge resolution diagnostics FIRST so they precede detector output,
-    // matching the FFI boundary's splice ordering.
-    report.diagnostics.splice(0..0, resolved.diagnostics);
-
-    // Output based on format
     let min_severity = match severity_filter {
         MinSeverity::Error => Severity::Error,
         MinSeverity::Warning => Severity::Warning,
@@ -120,17 +113,39 @@ fn run_scan(
 
     match format {
         OutputFormat::Json => {
-            println!("{}", output::format_json(&report));
+            let report = engine.analyze_json(
+                &resolved.mods,
+                resolved.load_order.as_ref(),
+                metadata,
+                resolved.diagnostics,
+                None,
+            );
+            write_json_report(BufWriter::new(io::stdout().lock()), &report)
+                .expect("failed to write JSON report to stdout");
+            exit_code_for_parts(
+                report.metadata().mods_scanned.is_empty(),
+                !report.diagnostics().is_empty(),
+                report.has_errors(),
+                report.has_error_diagnostics(),
+            )
         }
         OutputFormat::Human => {
+            let mut report =
+                engine.analyze(&resolved.mods, resolved.load_order.as_ref(), metadata, None);
+            report.diagnostics.splice(0..0, resolved.diagnostics);
             print!(
                 "{}",
                 output::format_human(&report, min_severity, group_by, use_color)
             );
+            exit_code_for(&report)
         }
     }
+}
 
-    exit_code_for(&report)
+fn write_json_report(mut writer: impl Write, report: &JsonReport) -> io::Result<()> {
+    serde_json::to_writer_pretty(&mut writer, report)?;
+    writeln!(writer)?;
+    writer.flush()
 }
 
 /// Exit-code ladder, isolated for automated coverage: 2 (total resolution
@@ -139,11 +154,25 @@ fn run_scan(
 /// NO diagnostics (e.g. --dir on an existing but empty directory) is 0; a
 /// nonexistent --dir yields an Error diagnostic and therefore exits 2.
 fn exit_code_for(report: &rcd_core::Report) -> i32 {
-    if report.metadata.mods_scanned.is_empty() && !report.diagnostics.is_empty() {
+    exit_code_for_parts(
+        report.metadata.mods_scanned.is_empty(),
+        !report.diagnostics.is_empty(),
+        report.has_errors(),
+        report.has_error_diagnostics(),
+    )
+}
+
+fn exit_code_for_parts(
+    no_mods: bool,
+    has_diagnostics: bool,
+    has_conflict_errors: bool,
+    has_error_diagnostics: bool,
+) -> i32 {
+    if no_mods && has_diagnostics {
         2 // total resolution failure — machine-readable diagnostics already on stdout
-    } else if report.has_errors() {
+    } else if has_conflict_errors {
         1
-    } else if report.has_error_diagnostics() {
+    } else if has_error_diagnostics {
         3
     } else {
         0
@@ -242,6 +271,20 @@ mod tests {
             winner: None,
             condition: None,
         })
+    }
+
+    #[test]
+    fn compact_json_writer_preserves_pretty_report_and_newline() {
+        let engine = Engine::new();
+        let report =
+            engine.analyze_json(&[], None, meta(vec![]), vec![diag(Severity::Error)], None);
+        let owned = Report::build(meta(vec![]), vec![], vec![diag(Severity::Error)]);
+        let mut bytes = Vec::new();
+        write_json_report(&mut bytes, &report).unwrap();
+        assert_eq!(
+            bytes,
+            format!("{}\n", serde_json::to_string_pretty(&owned).unwrap()).as_bytes()
+        );
     }
 
     #[test]

@@ -1,9 +1,19 @@
-use crate::report::ReportMetadata;
+use crate::report::{JsonConflicts, JsonReport, ReportMetadata};
 use crate::{Conflict, Diagnostic, LoadOrder, Mod, Report};
 
 pub trait Detector: Send + Sync {
     fn name(&self) -> &str;
     fn analyze(&self, mods: &[Mod], order: Option<&LoadOrder>) -> (Vec<Conflict>, Vec<Diagnostic>);
+
+    #[doc(hidden)]
+    fn analyze_for_json(
+        &self,
+        mods: &[Mod],
+        order: Option<&LoadOrder>,
+    ) -> (JsonConflicts, Vec<Diagnostic>) {
+        let (conflicts, diagnostics) = self.analyze(mods, order);
+        (conflicts.into(), diagnostics)
+    }
 }
 
 pub type ProgressFn = Box<dyn Fn(u32, u32, &str) + Send + Sync>;
@@ -28,38 +38,65 @@ impl Engine {
         metadata: ReportMetadata,
         progress: Option<&ProgressFn>,
     ) -> Report {
-        let mut all_conflicts: Option<Vec<Conflict>> = None;
-        let mut all_diagnostics: Option<Vec<Diagnostic>> = None;
+        let mut conflicts = Vec::new();
+        let diagnostics = self.run_detectors(mods, order, Vec::new(), progress, |detector| {
+            let (batch, diagnostics) = detector.analyze(mods, order);
+            append_batch(&mut conflicts, batch);
+            diagnostics
+        });
+        Report::build(metadata, conflicts, diagnostics)
+    }
 
+    /// Run the same detectors in the same order, retaining compact findings
+    /// for serialization where supported. Resolution diagnostics precede
+    /// detector diagnostics and load-order validation.
+    pub fn analyze_json(
+        &self,
+        mods: &[Mod],
+        order: Option<&LoadOrder>,
+        metadata: ReportMetadata,
+        resolution_diagnostics: Vec<Diagnostic>,
+        progress: Option<&ProgressFn>,
+    ) -> JsonReport {
+        let mut conflicts = Vec::with_capacity(self.detectors.len());
+        let diagnostics =
+            self.run_detectors(mods, order, resolution_diagnostics, progress, |detector| {
+                let (batch, diagnostics) = detector.analyze_for_json(mods, order);
+                conflicts.push(batch);
+                diagnostics
+            });
+        JsonReport::build(metadata, conflicts, diagnostics)
+    }
+
+    fn run_detectors(
+        &self,
+        mods: &[Mod],
+        order: Option<&LoadOrder>,
+        mut diagnostics: Vec<Diagnostic>,
+        progress: Option<&ProgressFn>,
+        mut run: impl FnMut(&dyn Detector) -> Vec<Diagnostic>,
+    ) -> Vec<Diagnostic> {
         for (i, detector) in self.detectors.iter().enumerate() {
             if let Some(progress) = progress {
                 progress(i as u32, self.detectors.len() as u32, detector.name());
             }
-
-            let (conflicts, diagnostics) = detector.analyze(mods, order);
-            if !conflicts.is_empty() {
-                match &mut all_conflicts {
-                    Some(existing) => existing.extend(conflicts),
-                    None => all_conflicts = Some(conflicts),
-                }
-            }
-            if !diagnostics.is_empty() {
-                match &mut all_diagnostics {
-                    Some(existing) => existing.extend(diagnostics),
-                    None => all_diagnostics = Some(diagnostics),
-                }
-            }
+            append_batch(&mut diagnostics, run(detector.as_ref()));
         }
-
-        let all_conflicts = all_conflicts.unwrap_or_default();
-        let mut all_diagnostics = all_diagnostics.unwrap_or_default();
-
-        // Validate load order against declared constraints
         if let Some(order) = order {
-            all_diagnostics.extend(crate::load_order::validate_load_order(mods, order));
+            diagnostics.extend(crate::load_order::validate_load_order(mods, order));
         }
+        diagnostics
+    }
+}
 
-        Report::build(metadata, all_conflicts, all_diagnostics)
+// Steal the first nonempty buffer instead of reallocating it into a new Vec.
+fn append_batch<T>(out: &mut Vec<T>, batch: Vec<T>) {
+    if !batch.is_empty() {
+        if out.is_empty() {
+            *out = batch;
+        } else {
+            out.extend(batch);
+        }
     }
 }
 
