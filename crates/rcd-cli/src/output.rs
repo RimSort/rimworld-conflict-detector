@@ -58,6 +58,9 @@ pub fn format_mods_list(
                 .collect::<Vec<_>>()
                 .join("\n\n")
         }
+        crate::args::OutputFormat::Sqlite => {
+            unreachable!("SQLite list output rejected before formatting")
+        }
     }
 }
 

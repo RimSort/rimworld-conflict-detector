@@ -268,6 +268,17 @@ impl CompactXPathOverlap {
         let [a, b] = &self.0;
         [&a.mod_summary, &b.mod_summary]
     }
+
+    pub(crate) fn target(&self) -> (&str, &str) {
+        let [a, b] = &self.0;
+        (
+            a.def_type.as_ref(),
+            a.def_name
+                .as_deref()
+                .or(b.def_name.as_deref())
+                .unwrap_or_default(),
+        )
+    }
 }
 
 impl Serialize for CompactXPathOverlap {

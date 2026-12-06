@@ -10,6 +10,8 @@
 
 ### Added
 
+- Add `scan --format sqlite --output <PATH>` completed-report export. Successful exports print a compact manifest (`format`, SQLite schema version, JSON schema version, absolute path, summary) while preserving existing scan exit-code precedence.
+- Add SQLite report schema v1 documentation (`docs/sqlite-report-format.md`) with compatibility checks, table/index contract, and read-only/query examples.
 - Add optional, defaultable diagnostic `code` and named string `params` fields
   for metadata, load-order and folder resolution, XML reads, structural parsing,
   replacement reconstruction and skipped-def counts, DLL scanning, FFI
@@ -23,6 +25,8 @@
 
 ### Changed
 
+- Raise the documented supported Rust floor to 1.89+ and declare `workspace.package.rust-version = "1.89"` with member-manifest inheritance.
+- CLI `list-mods` rejects SQLite format early; `--output` is accepted only for `scan --format sqlite`.
 - CLI JSON scans and FFI JSON reports share repeated XPath overlap operation data instead of copying it into every finding. CLI JSON scans also write pretty JSON directly to stdout without building a second report-sized string. Report schema, ordering, and exit codes are unchanged.
 
 ### Fixed

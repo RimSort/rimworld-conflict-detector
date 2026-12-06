@@ -9,6 +9,8 @@ pub mod load_order;
 pub mod mods_config;
 pub mod report;
 pub mod severity;
+#[cfg(feature = "sqlite")]
+pub mod sqlite;
 pub mod types;
 pub mod xml_io;
 

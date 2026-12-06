@@ -2,6 +2,7 @@
 name = "rcd-cli"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [[bin]]
@@ -9,7 +10,7 @@ name = "rcd"
 path = "src/main.rs"
 
 [dependencies]
-rcd-core = { workspace = true }
+rcd-core = { workspace = true, features = ["sqlite"] }
 rcd-xml = { workspace = true }
 rcd-harmony = { workspace = true }
 clap = { workspace = true }
@@ -19,3 +20,4 @@ owo-colors = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+rusqlite = { workspace = true }

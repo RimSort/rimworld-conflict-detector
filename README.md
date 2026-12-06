@@ -42,8 +42,9 @@ Input (mutually exclusive):
   --config <PATH>           Use RimWorld's ModsConfig.xml for active mod list & load order
 
 Output:
-  --format <human|json>     Output format (default: human)
-  --severity <error|warning|info>  Minimum severity to display in human output (default: info; JSON always emits everything; the trailing `Summary:` diagnostic counts are always totals)
+  --format <human|json|sqlite>  Output format (default: human)
+  --output <PATH>           Required for `scan --format sqlite`; rejected for human/json and for `list-mods`
+  --severity <error|warning|info>  Minimum severity to display in human output (default: info; JSON/SQLite always emit everything; the trailing `Summary:` diagnostic counts are always totals)
   --group-by <severity|mod> Grouping in human output (default: severity)
 
 Other:
@@ -123,6 +124,22 @@ its `xpath_same_def_non_overlap` tag and paired XPath expressions.
 Resolution diagnostics are included in this envelope rather than printed as
 non-JSON stderr text. The command retains its existing exit codes.
 
+### SQLite Output
+
+`rcd scan --format sqlite --output /absolute/or/relative/path/report.sqlite`
+exports a completed SQLite report and writes a compact JSON manifest to stdout:
+
+```json
+{"format":"sqlite","sqlite_schema_version":1,"json_schema_version":3,"path":"/abs/report.sqlite","summary":{...}}
+```
+
+SQLite output keeps the same finding/diagnostic payloads and exit-code ladder
+as JSON (`2 > 1 > 3 > 0`). Export can still succeed when the scan exits nonzero
+(for example, error conflicts or resolution diagnostics), and still emits the
+manifest for completed output. `list-mods` does not support SQLite output.
+See `docs/sqlite-report-format.md` for schema/version checks, `analysis_incomplete`
+semantics, and query examples.
+
 ### Folder and Patch Analysis Limits
 
 When a mod has `LoadFolders.xml`, folder selection uses the requested game
@@ -151,7 +168,7 @@ executing, and the sequence's `success` branch behavior is not evaluated.
 
 ## Building
 
-Requires Rust 1.85+ (edition 2024).
+Requires Rust 1.89+ (edition 2024).
 
 ```bash
 # Build everything

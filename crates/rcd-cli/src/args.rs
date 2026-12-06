@@ -22,6 +22,10 @@ pub struct Cli {
 
     #[arg(long, default_value = "severity", global = true)]
     pub group_by: GroupBy,
+
+    /// Output file path for SQLite report export
+    #[arg(long, global = true)]
+    pub output: Option<PathBuf>,
 }
 
 #[derive(Subcommand)]
@@ -78,6 +82,7 @@ pub struct ScanInput {
 pub enum OutputFormat {
     Human,
     Json,
+    Sqlite,
 }
 
 #[derive(Clone, ValueEnum)]
