@@ -110,6 +110,10 @@ fn extract_def_name_predicate(predicate: &str) -> Option<String> {
     None
 }
 
+fn field_paths_overlap(a: &str, b: &str) -> bool {
+    a.split('/').zip(b.split('/')).all(|(a, b)| a == b)
+}
+
 /// Check if two normalized XPaths target overlapping nodes.
 ///
 /// Overlap means:
@@ -137,19 +141,75 @@ pub fn xpaths_overlap(a: &NormalizedXPath, b: &NormalizedXPath) -> bool {
         (None, _) | (_, None) => true,
 
         // Both have field paths — check segment-by-segment prefix
-        (Some(fa), Some(fb)) => {
-            let segs_a: Vec<&str> = fa.split('/').collect();
-            let segs_b: Vec<&str> = fb.split('/').collect();
-            let min_len = segs_a.len().min(segs_b.len());
-
-            segs_a[..min_len] == segs_b[..min_len]
-        }
+        (Some(fa), Some(fb)) => field_paths_overlap(fa, fb),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn old_vec_field_paths_overlap(a: &str, b: &str) -> bool {
+        let segs_a: Vec<&str> = a.split('/').collect();
+        let segs_b: Vec<&str> = b.split('/').collect();
+        let min_len = segs_a.len().min(segs_b.len());
+
+        segs_a[..min_len] == segs_b[..min_len]
+    }
+
+    #[test]
+    fn field_paths_overlap_preserves_segment_prefixes() {
+        let paths = [
+            "",
+            "a",
+            "a/",
+            "a//b",
+            "a/b",
+            "stat",
+            "statBases",
+            "statBases/Value",
+        ];
+
+        for a in paths {
+            for b in paths {
+                assert_eq!(
+                    field_paths_overlap(a, b),
+                    old_vec_field_paths_overlap(a, b),
+                    "forward mismatch for ({a:?}, {b:?})"
+                );
+                assert_eq!(
+                    field_paths_overlap(b, a),
+                    old_vec_field_paths_overlap(b, a),
+                    "reverse mismatch for ({a:?}, {b:?})"
+                );
+            }
+        }
+
+        assert!(!field_paths_overlap("stat", "statBases"));
+        assert!(field_paths_overlap("statBases", "statBases/Value"));
+        assert!(!field_paths_overlap("a//b", "a/b"));
+        assert!(field_paths_overlap("a/", "a"));
+    }
+
+    #[test]
+    fn xpaths_overlap_full_function_controls() {
+        let different_types_a = normalize_xpath("Defs/ThingDef[defName=\"Steel\"]/statBases");
+        let different_types_b = normalize_xpath("Defs/PawnKindDef[defName=\"Steel\"]/statBases");
+        assert!(!xpaths_overlap(&different_types_a, &different_types_b));
+
+        let different_names_a = normalize_xpath("Defs/ThingDef[defName=\"Steel\"]/statBases");
+        let different_names_b = normalize_xpath("Defs/ThingDef[defName=\"Wood\"]/statBases");
+        assert!(!xpaths_overlap(&different_names_a, &different_names_b));
+
+        let wildcard_name = normalize_xpath("Defs/ThingDef/statBases");
+        let specific_name = normalize_xpath("Defs/ThingDef[defName=\"Steel\"]/statBases");
+        assert!(xpaths_overlap(&wildcard_name, &specific_name));
+
+        let whole_def = normalize_xpath("Defs/ThingDef[defName=\"Steel\"]");
+        let field_path = normalize_xpath("Defs/ThingDef[defName=\"Steel\"]/statBases/MaxHitPoints");
+        assert!(xpaths_overlap(&whole_def, &field_path));
+        assert!(xpaths_overlap(&field_path, &whole_def));
+    }
 
     #[test]
     fn normalize_full_xpath() {
