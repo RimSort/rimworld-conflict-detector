@@ -29,6 +29,7 @@
 - Raise the documented supported Rust floor to 1.89+ and declare `workspace.package.rust-version = "1.89"` with member-manifest inheritance.
 - CLI `list-mods` rejects SQLite format early; `--output` is accepted only for `scan --format sqlite`.
 - CLI JSON scans and FFI JSON reports share repeated XPath overlap operation data instead of copying it into every finding. CLI JSON scans also write pretty JSON directly to stdout without building a second report-sized string. Report schema, ordering, and exit codes are unchanged.
+- Harmony detector DLL analysis now reads bytes and parses metadata once per DLL on the detector path, then runs isolated attribute and manual extraction passes over the shared parsed resolution while preserving legacy warning codes/messages/order and public path-wrapper behavior.
 - Def-wire serialization now uses a shared borrowed payload layout for both owned conflicts and compact XPath overlap rows, removing per-row owned overlap materialization while preserving canonical JSON field order, spellings, null handling, and severity derivation.
 - XPath field-path overlap comparison now uses split-iterator segment matching in the two-present-field branch, preserving existing segment-prefix semantics (including empty and trailing segments) without temporary segment vectors.
 

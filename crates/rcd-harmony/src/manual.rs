@@ -45,8 +45,7 @@ pub fn detect_manual_patches(dll_path: &Path) -> std::io::Result<Vec<ManualPatch
     let dll_name = dll_path
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or("unknown.dll")
-        .to_string();
+        .unwrap_or("unknown.dll");
 
     let bytes = std::fs::read(dll_path)?;
 
@@ -55,6 +54,10 @@ pub fn detect_manual_patches(dll_path: &Path) -> std::io::Result<Vec<ManualPatch
         Err(_) => return Ok(Vec::new()),
     };
 
+    Ok(extract_manual_hints(&res, dll_name))
+}
+
+pub(crate) fn extract_manual_hints(res: &Resolution<'_>, dll_name: &str) -> Vec<ManualPatchHint> {
     let mut hints = Vec::new();
 
     for (type_idx, _typedef) in res.enumerate_type_definitions() {
@@ -72,7 +75,7 @@ pub fn detect_manual_patches(dll_path: &Path) -> std::io::Result<Vec<ManualPatch
                         hints.push(ManualPatchHint {
                             possible_type: None,
                             possible_method: decoded,
-                            dll_name: dll_name.clone(),
+                            dll_name: dll_name.to_string(),
                         });
                     }
                 }
@@ -80,7 +83,7 @@ pub fn detect_manual_patches(dll_path: &Path) -> std::io::Result<Vec<ManualPatch
         }
     }
 
-    Ok(hints)
+    hints
 }
 
 /// Heuristic: does this string look like it could be a .NET method name?

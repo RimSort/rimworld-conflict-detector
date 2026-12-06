@@ -198,6 +198,11 @@ subtree while sibling operations are still analyzed, with a warning diagnostic.
 Patch analysis is static: `PatchOperationSequence` operations are treated as
 executing, and the sequence's `success` branch behavior is not evaluated.
 
+Harmony detector scans now read and parse each DLL once per detector pass, then
+run attribute extraction and manual-hint extraction as isolated sequential
+passes over the shared parsed metadata. Public path-based Harmony wrapper APIs
+remain available and still read/parse independently when called directly.
+
 ## Building
 
 Requires Rust 1.89+ (edition 2024).
