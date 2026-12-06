@@ -691,6 +691,7 @@ dependencies = [
  "rcd-core",
  "rcd-harmony",
  "rcd-xml",
+ "rusqlite",
  "serde",
  "serde_json",
 ]

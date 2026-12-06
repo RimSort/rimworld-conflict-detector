@@ -13,15 +13,20 @@ Consumers must check all of the following before trusting payload rows:
 
 `report.analysis_incomplete = 1` means analysis was known to be degraded/skipped for at least one diagnostic; it does **not** mean export failure.
 
-## Manifest returned by CLI
+## Manifest returned by CLI and native FFI SQLite route
 
-On success, stdout receives a compact JSON manifest:
+On success, the CLI (`scan --format sqlite`) and native
+`rcd_analyze_to_sqlite` return the same compact JSON manifest:
 
 ```json
 {"format":"sqlite","sqlite_schema_version":1,"json_schema_version":3,"path":"/abs/path/report.sqlite","summary":{...}}
 ```
 
 `summary` equals the canonical report summary object.
+
+For native callers, this success payload is intentionally a small manifest only:
+it omits `conflicts` and `diagnostics`. Query the published SQLite file for rows.
+Failure payloads keep the existing error envelopes and are not size-bounded.
 
 ## Tables
 

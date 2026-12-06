@@ -12,6 +12,7 @@
 
 - Add `scan --format sqlite --output <PATH>` completed-report export. Successful exports print a compact manifest (`format`, SQLite schema version, JSON schema version, absolute path, summary) while preserving existing scan exit-code precedence.
 - Add SQLite report schema v1 documentation (`docs/sqlite-report-format.md`) with compatibility checks, table/index contract, and read-only/query examples.
+- Add additive native `rcd_analyze_to_sqlite(config_json, output_path, progress)` handoff that preserves existing error ownership (`rcd_free`) and legacy preparation error envelopes while returning a compact SQLite artifact manifest on success.
 - Add optional, defaultable diagnostic `code` and named string `params` fields
   for metadata, load-order and folder resolution, XML reads, structural parsing,
   replacement reconstruction and skipped-def counts, DLL scanning, FFI

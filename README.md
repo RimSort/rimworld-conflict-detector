@@ -140,6 +140,38 @@ manifest for completed output. `list-mods` does not support SQLite output.
 See `docs/sqlite-report-format.md` for schema/version checks, `analysis_incomplete`
 semantics, and query examples.
 
+### Native FFI entry points
+
+`rcd-ffi` exports two C ABI functions:
+
+```c
+char *rcd_analyze(const char *config_json, ProgressCallback progress);
+char *rcd_analyze_to_sqlite(const char *config_json, const char *output_path, ProgressCallback progress);
+void rcd_free(char *ptr);
+```
+
+Both analysis functions return UTF-8 JSON and never return a null pointer.
+Call `rcd_free` exactly once for every returned pointer (success or error).
+`config_json` and `output_path` must be null-terminated UTF-8 strings.
+
+- `rcd_analyze` keeps the existing full JSON report contract.
+- `rcd_analyze_to_sqlite` writes a completed SQLite artifact and returns only
+  the compact manifest (`format`, schema versions, absolute `path`, `summary`).
+  It does not include `conflicts` or `diagnostics` in successful responses.
+- Error envelopes are preserved: general failures return `{"error":"..."}`;
+  duplicate-package preparation failures return
+  `{"error":"...","diagnostics":[...]}` with the complete diagnostics list
+  in original order.
+
+Progress callback totals are unchanged for the legacy route and additive for
+SQLite export:
+
+- `rcd_analyze`: `(0,2,"xml")`, `(1,2,"harmony")`
+- `rcd_analyze_to_sqlite` success:
+  `(0,3,"xml")`, `(1,3,"harmony")`, `(2,3,"sqlite")`, `(3,3,"sqlite")`
+
+`(3,3,"sqlite")` is emitted only after successful publication.
+
 ### Folder and Patch Analysis Limits
 
 When a mod has `LoadFolders.xml`, folder selection uses the requested game

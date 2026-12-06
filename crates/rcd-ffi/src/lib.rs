@@ -42,151 +42,14 @@ pub unsafe extern "C" fn rcd_analyze(
     progress: Option<ProgressCallback>,
 ) -> *mut c_char {
     let result = std::panic::catch_unwind(|| {
-        let config_str = {
-            if config_json.is_null() {
-                return error_json("config_json is null");
-            }
-            match unsafe { CStr::from_ptr(config_json) }.to_str() {
-                Ok(s) => s.to_owned(),
-                Err(e) => return error_json(&format!("Invalid UTF-8 in config: {}", e)),
-            }
-        };
-
-        // Parse config strictly: known fields with invalid types are errors.
-        let config: RcdConfig = match serde_json::from_str(&config_str) {
+        let config = match parse_config(config_json) {
             Ok(config) => config,
-            Err(e) => return error_json(&format!("Invalid config JSON: {}", e)),
-        };
-        let game_version = config.game_version.as_deref();
-        let ordered = config.ordered;
-
-        // Parse all metadata first so every supplied mod is active when conditions resolve.
-        let mut mods = Vec::new();
-        let mut pre_diagnostics: Vec<rcd_core::Diagnostic> = Vec::new();
-        if !config.extras.is_empty() {
-            let keys = config.extras.keys().cloned().collect::<Vec<_>>().join(", ");
-            pre_diagnostics.push(rcd_core::Diagnostic {
-                affected_mod: None,
-                severity: rcd_core::Severity::Warning,
-                message: format!("Unknown config fields ignored: {keys}"),
-                source: rcd_core::DiagnosticSource::MetadataResolution,
-                analysis_incomplete: true,
-                code: Some("unknown_config_fields".into()),
-                params: [("fields".into(), keys)].into_iter().collect(),
-            });
-        }
-        if let Some(version) = game_version.filter(|v| !v.is_empty())
-            && rcd_core::load_folders::normalize_game_version(version).is_none()
-        {
-            pre_diagnostics.push(rcd_core::Diagnostic {
-                affected_mod: None,
-                severity: rcd_core::Severity::Warning,
-                message: format!(
-                    "Invalid game version {version:?}; falling back to default folder selection"
-                ),
-                source: rcd_core::DiagnosticSource::FolderResolution,
-                analysis_incomplete: true,
-                code: Some("invalid_game_version".into()),
-                params: [
-                    ("version".into(), version.to_owned()),
-                    ("version_debug".into(), format!("{version:?}")),
-                ]
-                .into_iter()
-                .collect(),
-            });
-        }
-        let mut package_paths: BTreeMap<String, std::path::PathBuf> = BTreeMap::new();
-        let mut duplicate = None;
-        for path in &config.mod_paths {
-            match rcd_core::about_xml::parse_about_xml(path) {
-                Ok(m) => {
-                    if let Some(first) = package_paths.get(&m.package_id) {
-                        if duplicate.is_none() {
-                            duplicate = Some(format!(
-                                "Duplicate package ID {}: {} and {}",
-                                m.package_id,
-                                std::path::Path::display(first),
-                                path.display()
-                            ));
-                        }
-                    } else {
-                        package_paths.insert(m.package_id.clone(), path.clone());
-                    }
-                    mods.push(m);
-                }
-                Err(e) => pre_diagnostics.push(rcd_core::diagnostic::about_parse_failure(
-                    path,
-                    &e,
-                    rcd_core::Severity::Error,
-                    rcd_core::DiagnosticSource::MetadataResolution,
-                )),
-            }
-        }
-        if let Some(error) = duplicate {
-            let json =
-                serde_json::json!({"error": error, "diagnostics": pre_diagnostics}).to_string();
-            return CString::new(json)
-                .expect("JSON cannot contain a raw NUL")
-                .into_raw();
-        }
-        rcd_core::content_files::mark_base_content(&mut mods);
-        let active_mods = mods
-            .iter()
-            .map(rcd_core::ModSummary::from)
-            .collect::<Vec<_>>();
-        for m in &mut mods {
-            pre_diagnostics.extend(rcd_core::folder::resolve_mod_folders_with_active(
-                m,
-                game_version,
-                &active_mods,
-            ));
-        }
-
-        let load_order = if ordered {
-            Some(rcd_core::LoadOrder::new(
-                mods.iter().map(|m| m.package_id.clone()).collect(),
-            ))
-        } else {
-            None
+            Err(ptr) => return ptr,
         };
 
-        // Set up progress callback wrapper
-        let progress_fn: Option<rcd_core::ProgressFn> = progress.map(|cb| {
-            let wrapper: rcd_core::ProgressFn = Box::new(move |current, total, phase| {
-                let phase_cstr =
-                    CString::new(phase).unwrap_or_else(|_| CString::new("unknown").unwrap());
-                cb(current, total, phase_cstr.as_ptr());
-            });
-            wrapper
-        });
-
-        // Run analysis
-        let mut engine = rcd_core::Engine::new();
-        engine.add_detector(Box::new(rcd_xml::XmlDetector));
-        engine.add_detector(Box::new(rcd_harmony::HarmonyDetector));
-
-        let metadata = rcd_core::report::ReportMetadata {
-            timestamp: chrono::Utc::now().to_rfc3339(),
-            game_version: game_version.map(String::from),
-            order_aware: load_order.is_some(),
-            mods_scanned: mods.iter().map(rcd_core::ModSummary::from).collect(),
-        };
-
-        let report = engine.analyze_json(
-            &mods,
-            load_order.as_ref(),
-            metadata,
-            pre_diagnostics,
-            progress_fn.as_ref(),
-        );
-
-        // Serialize report to JSON
-        match serde_json::to_string(&report) {
-            Ok(json) => match CString::new(json) {
-                Ok(cstr) => cstr.into_raw(),
-                Err(e) => error_json(&format!("Report contains null byte: {}", e)),
-            },
-            Err(e) => error_json(&format!("Failed to serialize report: {}", e)),
+        match analyze_config(config, progress, 2) {
+            Ok(report) => report_json(&report),
+            Err(error) => value_json(error),
         }
     });
 
@@ -196,11 +59,254 @@ pub unsafe extern "C" fn rcd_analyze(
     }
 }
 
-/// Free a string previously returned by `rcd_analyze`.
+/// Analyze mods for conflicts and export a completed SQLite report.
+///
+/// Takes a JSON config string and output path string.
+/// Returns a compact artifact manifest JSON on success and an error envelope on failure.
+/// The caller must free the returned string with `rcd_free`.
 ///
 /// # Safety
 ///
-/// `ptr` must be a pointer previously returned by `rcd_analyze`, or null.
+/// `config_json` and `output_path` must be valid, null-terminated C strings or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rcd_analyze_to_sqlite(
+    config_json: *const c_char,
+    output_path: *const c_char,
+    progress: Option<ProgressCallback>,
+) -> *mut c_char {
+    let result = std::panic::catch_unwind(|| {
+        let config = match parse_config(config_json) {
+            Ok(config) => config,
+            Err(ptr) => return ptr,
+        };
+        let output_path = match parse_output_path(output_path) {
+            Ok(path) => path,
+            Err(ptr) => return ptr,
+        };
+
+        let validated_output = match rcd_core::sqlite::validate_output_path(&output_path) {
+            Ok(path) => path,
+            Err(error) => return error_json(&error.to_string()),
+        };
+
+        let report = match analyze_config(config, progress, 3) {
+            Ok(report) => report,
+            Err(error) => return value_json(error),
+        };
+
+        emit_progress(progress, 2, 3, "sqlite");
+        let artifact = match rcd_core::sqlite::write_report(&report, &validated_output) {
+            Ok(artifact) => artifact,
+            Err(error) => return error_json(&error.to_string()),
+        };
+        emit_progress(progress, 3, 3, "sqlite");
+
+        match serde_json::to_string(&artifact) {
+            Ok(json) => into_c_string(json).unwrap_or_else(|e| {
+                error_json(&format!("SQLite manifest contains null byte: {e}"))
+            }),
+            Err(e) => error_json(&format!("Failed to serialize SQLite manifest: {e}")),
+        }
+    });
+
+    match result {
+        Ok(ptr) => ptr,
+        Err(_) => error_json("Internal error: panic during analysis"),
+    }
+}
+
+fn analyze_config(
+    config: RcdConfig,
+    progress: Option<ProgressCallback>,
+    progress_total: u32,
+) -> Result<rcd_core::report::JsonReport, serde_json::Value> {
+    let game_version = config.game_version.as_deref();
+    let ordered = config.ordered;
+
+    // Parse all metadata first so every supplied mod is active when conditions resolve.
+    let mut mods = Vec::new();
+    let mut pre_diagnostics: Vec<rcd_core::Diagnostic> = Vec::new();
+    if !config.extras.is_empty() {
+        let keys = config.extras.keys().cloned().collect::<Vec<_>>().join(", ");
+        pre_diagnostics.push(rcd_core::Diagnostic {
+            affected_mod: None,
+            severity: rcd_core::Severity::Warning,
+            message: format!("Unknown config fields ignored: {keys}"),
+            source: rcd_core::DiagnosticSource::MetadataResolution,
+            analysis_incomplete: true,
+            code: Some("unknown_config_fields".into()),
+            params: [("fields".into(), keys)].into_iter().collect(),
+        });
+    }
+    if let Some(version) = game_version.filter(|v| !v.is_empty())
+        && rcd_core::load_folders::normalize_game_version(version).is_none()
+    {
+        pre_diagnostics.push(rcd_core::Diagnostic {
+            affected_mod: None,
+            severity: rcd_core::Severity::Warning,
+            message: format!(
+                "Invalid game version {version:?}; falling back to default folder selection"
+            ),
+            source: rcd_core::DiagnosticSource::FolderResolution,
+            analysis_incomplete: true,
+            code: Some("invalid_game_version".into()),
+            params: [
+                ("version".into(), version.to_owned()),
+                ("version_debug".into(), format!("{version:?}")),
+            ]
+            .into_iter()
+            .collect(),
+        });
+    }
+    let mut package_paths: BTreeMap<String, std::path::PathBuf> = BTreeMap::new();
+    let mut duplicate = None;
+    for path in &config.mod_paths {
+        match rcd_core::about_xml::parse_about_xml(path) {
+            Ok(m) => {
+                if let Some(first) = package_paths.get(&m.package_id) {
+                    if duplicate.is_none() {
+                        duplicate = Some(format!(
+                            "Duplicate package ID {}: {} and {}",
+                            m.package_id,
+                            std::path::Path::display(first),
+                            path.display()
+                        ));
+                    }
+                } else {
+                    package_paths.insert(m.package_id.clone(), path.clone());
+                }
+                mods.push(m);
+            }
+            Err(e) => pre_diagnostics.push(rcd_core::diagnostic::about_parse_failure(
+                path,
+                &e,
+                rcd_core::Severity::Error,
+                rcd_core::DiagnosticSource::MetadataResolution,
+            )),
+        }
+    }
+    if let Some(error) = duplicate {
+        return Err(serde_json::json!({"error": error, "diagnostics": pre_diagnostics}));
+    }
+
+    rcd_core::content_files::mark_base_content(&mut mods);
+    let active_mods = mods
+        .iter()
+        .map(rcd_core::ModSummary::from)
+        .collect::<Vec<_>>();
+    for m in &mut mods {
+        pre_diagnostics.extend(rcd_core::folder::resolve_mod_folders_with_active(
+            m,
+            game_version,
+            &active_mods,
+        ));
+    }
+
+    let load_order = if ordered {
+        Some(rcd_core::LoadOrder::new(
+            mods.iter().map(|m| m.package_id.clone()).collect(),
+        ))
+    } else {
+        None
+    };
+
+    let progress_fn: Option<rcd_core::ProgressFn> = progress.map(|cb| {
+        let wrapper: rcd_core::ProgressFn = Box::new(move |current, _total, phase| {
+            let phase_cstr = CString::new(phase).unwrap_or_else(|_| {
+                CString::new("unknown").expect("fallback progress phase has no interior NUL")
+            });
+            cb(current, progress_total, phase_cstr.as_ptr());
+        });
+        wrapper
+    });
+
+    let mut engine = rcd_core::Engine::new();
+    engine.add_detector(Box::new(rcd_xml::XmlDetector));
+    engine.add_detector(Box::new(rcd_harmony::HarmonyDetector));
+
+    let metadata = rcd_core::report::ReportMetadata {
+        timestamp: chrono::Utc::now().to_rfc3339(),
+        game_version: game_version.map(String::from),
+        order_aware: load_order.is_some(),
+        mods_scanned: mods.iter().map(rcd_core::ModSummary::from).collect(),
+    };
+
+    Ok(engine.analyze_json(
+        &mods,
+        load_order.as_ref(),
+        metadata,
+        pre_diagnostics,
+        progress_fn.as_ref(),
+    ))
+}
+
+fn parse_config(config_json: *const c_char) -> Result<RcdConfig, *mut c_char> {
+    let config_str = parse_c_string(
+        config_json,
+        "config_json is null",
+        "Invalid UTF-8 in config",
+    )?;
+    serde_json::from_str(&config_str).map_err(|e| error_json(&format!("Invalid config JSON: {e}")))
+}
+
+fn parse_output_path(output_path: *const c_char) -> Result<std::path::PathBuf, *mut c_char> {
+    let output = parse_c_string(
+        output_path,
+        "output_path is null",
+        "Invalid UTF-8 in output path",
+    )?;
+    Ok(std::path::PathBuf::from(output))
+}
+
+fn parse_c_string(
+    input: *const c_char,
+    null_error: &str,
+    utf8_context: &str,
+) -> Result<String, *mut c_char> {
+    if input.is_null() {
+        return Err(error_json(null_error));
+    }
+    unsafe { CStr::from_ptr(input) }
+        .to_str()
+        .map(str::to_owned)
+        .map_err(|e| error_json(&format!("{utf8_context}: {e}")))
+}
+
+fn report_json(report: &rcd_core::report::JsonReport) -> *mut c_char {
+    match serde_json::to_string(report) {
+        Ok(json) => into_c_string(json)
+            .unwrap_or_else(|e| error_json(&format!("Report contains null byte: {e}"))),
+        Err(e) => error_json(&format!("Failed to serialize report: {e}")),
+    }
+}
+
+fn value_json(value: serde_json::Value) -> *mut c_char {
+    match serde_json::to_string(&value) {
+        Ok(json) => into_c_string(json)
+            .unwrap_or_else(|e| error_json(&format!("Error response contains null byte: {e}"))),
+        Err(e) => error_json(&format!("Failed to serialize error response: {e}")),
+    }
+}
+
+fn into_c_string(json: String) -> Result<*mut c_char, std::ffi::NulError> {
+    CString::new(json).map(CString::into_raw)
+}
+
+fn emit_progress(progress: Option<ProgressCallback>, current: u32, total: u32, phase: &str) {
+    if let Some(callback) = progress {
+        let phase_cstr = CString::new(phase).unwrap_or_else(|_| {
+            CString::new("unknown").expect("fallback progress phase has no interior NUL")
+        });
+        callback(current, total, phase_cstr.as_ptr());
+    }
+}
+
+/// Free a string previously returned by `rcd_analyze` or `rcd_analyze_to_sqlite`.
+///
+/// # Safety
+///
+/// `ptr` must be a pointer previously returned by `rcd_analyze` or
+/// `rcd_analyze_to_sqlite`, or null.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rcd_free(ptr: *mut c_char) {
     if !ptr.is_null() {
@@ -218,7 +324,11 @@ fn error_json(msg: &str) -> *mut c_char {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rusqlite::Connection;
     use std::ffi::{CStr, CString};
+    use std::path::Path;
+    use std::sync::{Arc, Barrier};
+    use std::thread;
 
     #[test]
     fn duplicate_parsed_package_ids_are_rejected() {
@@ -444,6 +554,298 @@ mod tests {
     }
 
     #[test]
+    fn sqlite_success_manifest_matches_json_rows_and_progress_contract() {
+        use std::cell::RefCell;
+
+        thread_local! {
+            static PROGRESS: RefCell<Vec<(u32, u32, String)>> = const { RefCell::new(Vec::new()) };
+        }
+
+        extern "C" fn record(current: u32, total: u32, phase: *const c_char) {
+            let phase = unsafe { CStr::from_ptr(phase) }
+                .to_string_lossy()
+                .into_owned();
+            PROGRESS.with_borrow_mut(|events| events.push((current, total, phase)));
+        }
+
+        let fixture =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/mods");
+        let temp = TempDir::new();
+        let output = temp.path().join("report.sqlite");
+        let config = serde_json::json!({
+            "mod_paths": [fixture.join("mod_c"), fixture.join("mod_d")],
+            "ordered": true,
+            "game_version": "1.5",
+            "extra": true
+        });
+
+        let canonical = analyze_json(config.clone());
+        let manifest = analyze_sqlite_raw(config, &output, Some(record));
+
+        assert_eq!(
+            PROGRESS.with_borrow_mut(std::mem::take),
+            vec![
+                (0, 3, String::from("xml")),
+                (1, 3, String::from("harmony")),
+                (2, 3, String::from("sqlite")),
+                (3, 3, String::from("sqlite")),
+            ]
+        );
+        assert_eq!(manifest["format"], "sqlite");
+        assert_eq!(manifest["sqlite_schema_version"], 1);
+        assert_eq!(manifest["json_schema_version"], 3);
+        assert!(manifest.get("conflicts").is_none());
+        assert!(manifest.get("diagnostics").is_none());
+
+        let absolute_output = std::path::absolute(&output).unwrap();
+        assert_eq!(manifest["path"], absolute_output.display().to_string());
+        assert_eq!(manifest["summary"], canonical["summary"]);
+
+        let connection = Connection::open(&output).unwrap();
+
+        let (format, json_schema, status, analysis_incomplete, metadata_json, summary_json): (
+            String,
+            i64,
+            String,
+            i64,
+            String,
+            String,
+        ) = connection
+            .query_row(
+                "SELECT format, json_schema_version, status, analysis_incomplete, metadata_json, summary_json FROM report WHERE id = 1",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )
+            .unwrap();
+
+        assert_eq!(format, "rcd-report");
+        assert_eq!(json_schema, 3);
+        assert_eq!(status, "complete");
+        assert_eq!(analysis_incomplete, 1);
+
+        let mut metadata = serde_json::from_str::<serde_json::Value>(&metadata_json).unwrap();
+        let mut expected_metadata = canonical["metadata"].clone();
+        metadata["timestamp"] = serde_json::Value::String("fixed".into());
+        expected_metadata["timestamp"] = serde_json::Value::String("fixed".into());
+        assert_eq!(metadata, expected_metadata);
+
+        let summary = serde_json::from_str::<serde_json::Value>(&summary_json).unwrap();
+        assert_eq!(summary, canonical["summary"]);
+
+        let mut finding_stmt = connection
+            .prepare("SELECT payload_json FROM findings ORDER BY ordinal")
+            .unwrap();
+        let finding_rows = finding_stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let findings = finding_rows
+            .into_iter()
+            .map(|payload| serde_json::from_str::<serde_json::Value>(&payload).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            findings,
+            canonical["conflicts"].as_array().unwrap().to_vec()
+        );
+
+        let mut diagnostic_stmt = connection
+            .prepare("SELECT payload_json FROM diagnostics ORDER BY ordinal")
+            .unwrap();
+        let diagnostic_rows = diagnostic_stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let diagnostics = diagnostic_rows
+            .into_iter()
+            .map(|payload| serde_json::from_str::<serde_json::Value>(&payload).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            diagnostics,
+            canonical["diagnostics"].as_array().unwrap().to_vec()
+        );
+    }
+
+    #[test]
+    fn sqlite_duplicate_and_unreadable_metadata_preserve_all_diagnostics() {
+        let root = TempDir::new();
+        let first = make_mod(&root.path().join("first"), "Example.Mod", "One", None);
+        let second = make_mod(&root.path().join("second"), "example.mod", "Two", None);
+        let missing_one = root.path().join("missing-one");
+        let missing_two = root.path().join("missing-two");
+        let missing_three = root.path().join("missing-three");
+        let output = root.path().join("should-not-exist.sqlite");
+        let config = serde_json::json!({
+            "mod_paths": [&missing_one, &first, &missing_two, &second, &missing_three]
+        });
+
+        let legacy = analyze_json(config.clone());
+        let sqlite = analyze_sqlite_raw(config, &output, None);
+        let expected_error = format!(
+            "Duplicate package ID example.mod: {} and {}",
+            first.display(),
+            second.display()
+        );
+        assert_eq!(legacy["error"], expected_error);
+        assert_eq!(sqlite["error"], expected_error);
+
+        let expected_diagnostics = serde_json::json!([
+            expected_about_parse_diagnostic(&missing_one),
+            expected_about_parse_diagnostic(&missing_two),
+            expected_about_parse_diagnostic(&missing_three),
+        ]);
+
+        assert_eq!(legacy["diagnostics"], expected_diagnostics);
+        assert_eq!(sqlite["diagnostics"], expected_diagnostics);
+        assert!(!output.exists());
+    }
+
+    #[test]
+    fn sqlite_invalid_and_null_inputs_return_json_errors() {
+        let temp = TempDir::new();
+        let output = temp.path().join("null-test.sqlite");
+        let output_c = CString::new(output.display().to_string()).unwrap();
+        let config = CString::new(r#"{"mod_paths":[]}"#).unwrap();
+
+        let null_config =
+            unsafe { rcd_analyze_to_sqlite(std::ptr::null(), output_c.as_ptr(), None) };
+        let null_config = take_json_response(null_config);
+        assert_eq!(null_config["error"], "config_json is null");
+
+        let null_output = unsafe { rcd_analyze_to_sqlite(config.as_ptr(), std::ptr::null(), None) };
+        let null_output = take_json_response(null_output);
+        assert_eq!(null_output["error"], "output_path is null");
+
+        let invalid_utf8 = CString::new([0xff]).unwrap();
+        let invalid_config =
+            unsafe { rcd_analyze_to_sqlite(invalid_utf8.as_ptr(), output_c.as_ptr(), None) };
+        let invalid_config = take_json_response(invalid_config);
+        assert!(
+            invalid_config["error"]
+                .as_str()
+                .unwrap()
+                .starts_with("Invalid UTF-8 in config:")
+        );
+
+        let invalid_output =
+            unsafe { rcd_analyze_to_sqlite(config.as_ptr(), invalid_utf8.as_ptr(), None) };
+        let invalid_output = take_json_response(invalid_output);
+        assert!(
+            invalid_output["error"]
+                .as_str()
+                .unwrap()
+                .starts_with("Invalid UTF-8 in output path:")
+        );
+
+        let malformed = CString::new("not json").unwrap();
+        let malformed_response =
+            unsafe { rcd_analyze_to_sqlite(malformed.as_ptr(), output_c.as_ptr(), None) };
+        let malformed_response = take_json_response(malformed_response);
+        assert!(
+            malformed_response["error"]
+                .as_str()
+                .unwrap()
+                .starts_with("Invalid config JSON:")
+        );
+    }
+
+    #[test]
+    fn sqlite_output_failures_do_not_emit_completion_progress() {
+        use std::cell::RefCell;
+
+        thread_local! {
+            static PROGRESS: RefCell<Vec<(u32, u32, String)>> = const { RefCell::new(Vec::new()) };
+        }
+
+        extern "C" fn record(current: u32, total: u32, phase: *const c_char) {
+            let phase = unsafe { CStr::from_ptr(phase) }
+                .to_string_lossy()
+                .into_owned();
+            PROGRESS.with_borrow_mut(|events| events.push((current, total, phase)));
+        }
+
+        let temp = TempDir::new();
+        let output = temp.path().join("existing.sqlite");
+        let sentinel = b"do-not-overwrite";
+        std::fs::write(&output, sentinel).unwrap();
+
+        let response =
+            analyze_sqlite_raw(serde_json::json!({"mod_paths": []}), &output, Some(record));
+        assert!(
+            response["error"]
+                .as_str()
+                .unwrap()
+                .contains("destination already exists")
+        );
+        assert!(
+            PROGRESS
+                .with_borrow_mut(std::mem::take)
+                .into_iter()
+                .all(|(current, total, phase)| !(current == 3 && total == 3 && phase == "sqlite"))
+        );
+        assert_eq!(std::fs::read(&output).unwrap(), sentinel);
+    }
+
+    #[test]
+    fn sqlite_distinct_outputs_can_run_concurrently() {
+        let temp = TempDir::new();
+        let first_output = temp.path().join("first.sqlite");
+        let second_output = temp.path().join("second.sqlite");
+        let first_config = serde_json::json!({"mod_paths": []});
+        let second_config = serde_json::json!({"mod_paths": []});
+
+        let first = thread::spawn(move || analyze_sqlite_raw(first_config, &first_output, None));
+        let second = thread::spawn(move || analyze_sqlite_raw(second_config, &second_output, None));
+
+        let first = first.join().unwrap();
+        let second = second.join().unwrap();
+
+        assert_eq!(first["format"], "sqlite");
+        assert_eq!(second["format"], "sqlite");
+    }
+
+    #[test]
+    fn sqlite_same_target_contention_allows_at_most_one_publication() {
+        let temp = TempDir::new();
+        let output = temp.path().join("shared.sqlite");
+        let barrier = Arc::new(Barrier::new(3));
+        let path_a = output.clone();
+        let path_b = output.clone();
+        let gate_a = barrier.clone();
+        let gate_b = barrier.clone();
+
+        let first = thread::spawn(move || {
+            gate_a.wait();
+            analyze_sqlite_raw(serde_json::json!({"mod_paths": []}), &path_a, None)
+        });
+        let second = thread::spawn(move || {
+            gate_b.wait();
+            analyze_sqlite_raw(serde_json::json!({"mod_paths": []}), &path_b, None)
+        });
+
+        barrier.wait();
+        let first = first.join().unwrap();
+        let second = second.join().unwrap();
+
+        let successes =
+            usize::from(first.get("error").is_none()) + usize::from(second.get("error").is_none());
+        assert!(successes <= 1, "responses: {first:?} {second:?}");
+        if output.exists() {
+            Connection::open(&output).unwrap();
+        }
+    }
+
+    #[test]
     fn ffi_diagnostics_preserve_resolution_detector_and_order_precedence() {
         use std::cell::RefCell;
         thread_local! {
@@ -658,6 +1060,42 @@ mod tests {
         let json = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_owned();
         unsafe { rcd_free(ptr) };
         json
+    }
+
+    fn analyze_sqlite_raw(
+        value: serde_json::Value,
+        path: &Path,
+        progress: Option<ProgressCallback>,
+    ) -> serde_json::Value {
+        let config = CString::new(value.to_string()).unwrap();
+        let output = CString::new(path.display().to_string()).unwrap();
+        let ptr = unsafe { rcd_analyze_to_sqlite(config.as_ptr(), output.as_ptr(), progress) };
+        take_json_response(ptr)
+    }
+
+    fn take_json_response(ptr: *mut c_char) -> serde_json::Value {
+        assert!(!ptr.is_null());
+        let response = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_owned();
+        unsafe { rcd_free(ptr) };
+        serde_json::from_str(&response).unwrap()
+    }
+
+    fn expected_about_parse_diagnostic(path: &Path) -> serde_json::Value {
+        let detail = rcd_core::about_xml::parse_about_xml(path)
+            .expect_err("path is intentionally missing")
+            .to_string();
+        serde_json::json!({
+            "affected_mod": serde_json::Value::Null,
+            "severity": "error",
+            "message": format!("Failed to parse mod at {}: {}", path.display(), detail),
+            "source": "metadata_resolution",
+            "analysis_incomplete": true,
+            "code": "about_parse_failure",
+            "params": {
+                "path": path.display().to_string(),
+                "detail": detail,
+            },
+        })
     }
 
     struct TempDir(std::path::PathBuf);
