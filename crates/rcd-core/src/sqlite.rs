@@ -58,16 +58,17 @@ pub fn validate_output_path(output_path: &Path) -> Result<PathBuf, SqliteReportE
         ));
     }
 
-    let absolute = if output_path.is_absolute() {
-        output_path.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .map_err(|source| SqliteReportError::Io {
-                context: "resolving current directory",
-                source,
-            })?
-            .join(output_path)
-    };
+    let absolute = std::path::absolute(output_path).map_err(|source| SqliteReportError::Io {
+        context: "resolving absolute output path",
+        source,
+    })?;
+
+    if !absolute.is_absolute() {
+        return Err(SqliteReportError::InvalidOutput(format!(
+            "resolved path is not absolute: {}",
+            absolute.display()
+        )));
+    }
 
     if absolute.file_name().is_none() {
         return Err(SqliteReportError::InvalidOutput(format!(

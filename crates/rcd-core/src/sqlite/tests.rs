@@ -10,7 +10,7 @@ use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const FINDINGS_TABLE: &str = "findings";
 const DIAGNOSTICS_TABLE: &str = "diagnostics";
@@ -468,6 +468,85 @@ fn sqlite_projection_matches_payload() {
         .unwrap();
     assert_eq!(empty_findings, 0);
     assert_eq!(empty_diagnostics, 0);
+}
+
+#[test]
+fn validate_output_path_normalizes_relative_dot_components_to_absolute_path() {
+    let cwd = std::env::current_dir().unwrap();
+    let parent_dir = tempfile::Builder::new()
+        .prefix("sqlite-path-normalize-")
+        .tempdir_in(&cwd)
+        .unwrap();
+
+    let relative_output = PathBuf::from(".")
+        .join(parent_dir.path().file_name().unwrap())
+        .join("normalized.sqlite");
+
+    let expected = cwd
+        .join(parent_dir.path().file_name().unwrap())
+        .join("normalized.sqlite");
+
+    let validated = validate_output_path(&relative_output).unwrap();
+    assert!(validated.is_absolute());
+    assert_eq!(validated.as_os_str(), expected.as_os_str());
+}
+
+#[cfg(windows)]
+fn current_drive_prefix(cwd: &Path) -> String {
+    use std::path::{Component, Prefix};
+
+    let prefix = cwd
+        .components()
+        .find_map(|component| match component {
+            Component::Prefix(prefix) => Some(prefix.kind()),
+            _ => None,
+        })
+        .expect("cwd must include a Windows drive prefix");
+
+    match prefix {
+        Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => format!("{}:", letter as char),
+        other => panic!("unsupported Windows prefix kind for test: {other:?}"),
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn drive_relative_output_path_is_resolved_to_absolute_and_reopenable() {
+    let cwd = std::env::current_dir().unwrap();
+    let report = fixture_report();
+    let parent_dir = tempfile::Builder::new()
+        .prefix("sqlite-drive-relative-")
+        .tempdir_in(&cwd)
+        .unwrap();
+
+    let drive_prefix = current_drive_prefix(&cwd);
+    let relative_parent = parent_dir.path().strip_prefix(&cwd).unwrap();
+    let drive_relative = PathBuf::from(format!(
+        "{}{}",
+        drive_prefix,
+        relative_parent.join("drive-relative.sqlite").display()
+    ));
+
+    assert!(
+        !drive_relative.is_absolute(),
+        "fixture must remain drive-relative: {}",
+        drive_relative.display()
+    );
+
+    let validated = validate_output_path(&drive_relative).unwrap();
+    assert!(validated.is_absolute());
+
+    let artifact = write_report(&report, &drive_relative).unwrap();
+    assert!(artifact.path.is_absolute());
+    assert_eq!(artifact.path.as_os_str(), validated.as_os_str());
+
+    let db = Connection::open_with_flags(&artifact.path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    assert_eq!(
+        db.query_row("SELECT status FROM report", [], |row| row
+            .get::<_, String>(0))
+            .unwrap(),
+        "complete"
+    );
 }
 
 #[test]
