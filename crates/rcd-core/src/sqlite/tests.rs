@@ -28,6 +28,8 @@ fn fixture_report() -> JsonReport {
     let mod_a = mod_summary("mod.alpha", "Mod \"Alpha\"", Some("Author α"));
     let mod_b = mod_summary("mod.beta", "Mod Beta", Some("Author β"));
     let mod_c = mod_summary("mod.gamma", "Mod Gamma", None);
+    let mut mod_a_duplicate = mod_summary("mod.alpha", "Mod Alpha Duplicate", None);
+    mod_a_duplicate.is_base_content = true;
 
     let direct_replacement = Conflict::Def(DefConflict {
         target: DefTarget {
@@ -83,6 +85,24 @@ fn fixture_report() -> JsonReport {
         Some(2),
     )
     .into_shared();
+    let overlap_wild_a = XPathOverlapOp::new(
+        &mod_b,
+        "Defs/ThingDef/label",
+        "ThingDef",
+        None,
+        None,
+        Some(3),
+    )
+    .into_shared();
+    let overlap_wild_b = XPathOverlapOp::new(
+        &mod_c,
+        "Defs/ThingDef/description",
+        "ThingDef",
+        None,
+        Some("mod.beta"),
+        Some(4),
+    )
+    .into_shared();
 
     let same_def_non_overlap = Conflict::Def(DefConflict {
         target: DefTarget {
@@ -104,6 +124,19 @@ fn fixture_report() -> JsonReport {
         },
         winner: None,
         condition: Some("when enabled".to_owned()),
+    });
+
+    let empty_named_target = Conflict::Def(DefConflict {
+        target: DefTarget {
+            def_type: "ThingDef".to_owned(),
+            def_name: "".to_owned(),
+        },
+        mods: vec![mod_a.clone(), mod_c.clone()],
+        mechanism: DefConflictMechanism::DirectReplacement {
+            divergent_fields: vec!["label".to_owned()],
+        },
+        winner: None,
+        condition: None,
     });
 
     let harmony_conflict = Conflict::Harmony(HarmonyConflict {
@@ -145,35 +178,39 @@ fn fixture_report() -> JsonReport {
         execution_order: Some(vec!["mod.alpha".to_owned(), "mod.gamma".to_owned()]),
     });
 
+    let warning_diagnostic = Diagnostic {
+        affected_mod: Some("mod.gamma".to_owned()),
+        severity: Severity::Warning,
+        message: "Skipped parse detail \"Ω\" and NUL \0 marker".to_owned(),
+        source: DiagnosticSource::XmlParsing,
+        analysis_incomplete: true,
+        code: Some("xml_parse_warning".to_owned()),
+        params: [
+            ("path".to_owned(), "/tmp/mod_gamma/About.xml".to_owned()),
+            ("reason".to_owned(), "unexpected token".to_owned()),
+        ]
+        .into_iter()
+        .collect(),
+    };
+    let error_diagnostic = Diagnostic {
+        affected_mod: None,
+        severity: Severity::Error,
+        message: "Load order mismatch".to_owned(),
+        source: DiagnosticSource::MetadataResolution,
+        analysis_incomplete: false,
+        code: Some("load_order_violation".to_owned()),
+        params: [
+            ("mod".to_owned(), "mod.beta".to_owned()),
+            ("required_after".to_owned(), "mod.alpha".to_owned()),
+        ]
+        .into_iter()
+        .collect(),
+    };
+
     let diagnostics = vec![
-        Diagnostic {
-            affected_mod: Some("mod.gamma".to_owned()),
-            severity: Severity::Warning,
-            message: "Skipped parse detail \"Ω\" and NUL \0 marker".to_owned(),
-            source: DiagnosticSource::XmlParsing,
-            analysis_incomplete: true,
-            code: Some("xml_parse_warning".to_owned()),
-            params: [
-                ("path".to_owned(), "/tmp/mod_gamma/About.xml".to_owned()),
-                ("reason".to_owned(), "unexpected token".to_owned()),
-            ]
-            .into_iter()
-            .collect(),
-        },
-        Diagnostic {
-            affected_mod: None,
-            severity: Severity::Error,
-            message: "Load order mismatch".to_owned(),
-            source: DiagnosticSource::MetadataResolution,
-            analysis_incomplete: false,
-            code: Some("load_order_violation".to_owned()),
-            params: [
-                ("mod".to_owned(), "mod.beta".to_owned()),
-                ("required_after".to_owned(), "mod.alpha".to_owned()),
-            ]
-            .into_iter()
-            .collect(),
-        },
+        warning_diagnostic.clone(),
+        error_diagnostic,
+        warning_diagnostic,
     ];
 
     JsonReport::build(
@@ -181,13 +218,18 @@ fn fixture_report() -> JsonReport {
             timestamp: "fixed".to_owned(),
             game_version: Some("1.5".to_owned()),
             order_aware: true,
-            mods_scanned: vec![mod_a, mod_b, mod_c],
+            mods_scanned: vec![mod_a, mod_b, mod_c, mod_a_duplicate],
         },
         vec![JsonConflicts::with_xpath_overlaps(
-            vec![direct_replacement.clone(), xpath_on_replaced],
+            vec![
+                direct_replacement.clone(),
+                xpath_on_replaced,
+                empty_named_target,
+            ],
             vec![vec![
                 CompactXPathOverlap::new(&overlap_a, &overlap_b),
                 CompactXPathOverlap::new(&overlap_a, &overlap_c),
+                CompactXPathOverlap::new(&overlap_wild_a, &overlap_wild_b),
             ]],
             vec![same_def_non_overlap, harmony_conflict, direct_replacement],
         )],
@@ -428,10 +470,13 @@ fn sqlite_projection_matches_payload() {
     assert!(mechanisms.contains("x_path_on_replaced_def"));
     assert!(mechanisms.contains("xpath_same_def_non_overlap"));
 
-    let expected_conflicts = serde_json::to_value(&report).unwrap()["conflicts"]
+    let expected = serde_json::to_value(&report).unwrap();
+    let expected_conflicts = expected["conflicts"].as_array().unwrap().clone();
+    let expected_mods = expected["metadata"]["mods_scanned"]
         .as_array()
         .unwrap()
         .clone();
+    let expected_diagnostics = expected["diagnostics"].as_array().unwrap().clone();
     assert_eq!(rows.len(), expected_conflicts.len());
 
     let duplicate_count = expected_conflicts
@@ -445,6 +490,198 @@ fn sqlite_projection_matches_payload() {
 
     let expected_ordinals: Vec<i64> = (0..rows.len() as i64).collect();
     assert_eq!(paged_ordinals, expected_ordinals);
+
+    let mut mod_statement = db
+        .prepare(
+            "SELECT ordinal, package_id, name, author, is_base_content FROM mods ORDER BY ordinal ASC",
+        )
+        .unwrap();
+    let mod_rows: Vec<(i64, String, String, Option<String>, i64)> = mod_statement
+        .query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(mod_rows.len(), expected_mods.len());
+    for (index, (ordinal, package_id, name, author, is_base_content)) in mod_rows.iter().enumerate()
+    {
+        let expected_mod = &expected_mods[index];
+        assert_eq!(*ordinal, index as i64);
+        assert_eq!(package_id, expected_mod["package_id"].as_str().unwrap());
+        assert_eq!(name, expected_mod["name"].as_str().unwrap());
+        assert_eq!(author.as_deref(), expected_mod["author"].as_str());
+        let expected_is_base_content = if expected_mod["is_base_content"].as_bool().unwrap() {
+            1_i64
+        } else {
+            0_i64
+        };
+        assert_eq!(*is_base_content, expected_is_base_content);
+    }
+    assert_eq!(
+        mod_rows
+            .iter()
+            .filter(|(_, package_id, _, _, _)| package_id == "mod.alpha")
+            .count(),
+        2,
+        "fixture must include duplicate metadata entries"
+    );
+
+    let mut diagnostic_statement = db
+        .prepare(
+            "SELECT ordinal, severity, source, affected_mod, code, analysis_incomplete, message, payload_json
+             FROM diagnostics ORDER BY ordinal ASC",
+        )
+        .unwrap();
+    let diagnostic_rows: Vec<(
+        i64,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        i64,
+        String,
+        Value,
+    )> = diagnostic_statement
+        .query_map([], |row| {
+            let payload_json: String = row.get(7)?;
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+                row.get(6)?,
+                serde_json::from_str::<Value>(&payload_json).unwrap(),
+            ))
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(diagnostic_rows.len(), expected_diagnostics.len());
+    for (ordinal, severity, source, affected_mod, code, analysis_incomplete, message, payload) in
+        &diagnostic_rows
+    {
+        assert_eq!(severity, payload["severity"].as_str().unwrap());
+        assert_eq!(source, payload["source"].as_str().unwrap());
+        assert_eq!(affected_mod.as_deref(), payload["affected_mod"].as_str());
+        assert_eq!(code.as_deref(), payload["code"].as_str());
+        let expected_analysis_incomplete = if payload["analysis_incomplete"].as_bool().unwrap() {
+            1_i64
+        } else {
+            0_i64
+        };
+        assert_eq!(*analysis_incomplete, expected_analysis_incomplete);
+        assert_eq!(message, payload["message"].as_str().unwrap());
+        assert_eq!(*payload, expected_diagnostics[*ordinal as usize]);
+    }
+    assert!(
+        diagnostic_rows[0].7 == diagnostic_rows[2].7,
+        "fixture must include duplicate diagnostics"
+    );
+
+    let empty_target_rows: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM findings WHERE target_name = ''",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let null_target_rows: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM findings WHERE target_name IS NULL",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(empty_target_rows >= 2);
+    assert_eq!(null_target_rows, 0);
+    assert!(
+        expected_conflicts.iter().any(|payload| {
+            payload["target"]["def_name"] == json!("")
+                && payload["mechanism"].get("direct_replacement").is_some()
+        }),
+        "fixture must include explicit empty target names"
+    );
+    assert!(
+        expected_conflicts.iter().any(|payload| {
+            payload["target"]["def_name"] == json!("")
+                && payload["mechanism"]
+                    .get("x_path_overlap")
+                    .and_then(|mechanism| mechanism["wildcard"].as_bool())
+                    == Some(true)
+        }),
+        "fixture must include wildcard overlaps that keep empty target names distinct from explicit empty names"
+    );
+
+    let warning_ordinals: Vec<i64> = db
+        .prepare("SELECT ordinal FROM findings WHERE severity = ? ORDER BY ordinal ASC")
+        .unwrap()
+        .query_map(["warning"], |row| row.get::<_, i64>(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let expected_warning_ordinals: Vec<i64> = rows
+        .iter()
+        .filter_map(|(ordinal, _, severity, _, _, _, _)| {
+            (severity == "warning").then_some(*ordinal)
+        })
+        .collect();
+    assert_eq!(warning_ordinals, expected_warning_ordinals);
+
+    let empty_target_ordinals: Vec<i64> = db
+        .prepare(
+            "SELECT ordinal FROM findings WHERE target_type = ? AND target_name = ? ORDER BY ordinal ASC",
+        )
+        .unwrap()
+        .query_map(["ThingDef", ""], |row| row.get::<_, i64>(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let expected_empty_target_ordinals: Vec<i64> = rows
+        .iter()
+        .filter_map(|(ordinal, _, _, target_type, target_name, _, _)| {
+            (target_type == "ThingDef" && target_name.is_empty()).then_some(*ordinal)
+        })
+        .collect();
+    assert_eq!(empty_target_ordinals, expected_empty_target_ordinals);
+
+    let exists_mod_alpha_ordinals: Vec<i64> = db
+        .prepare(
+            "SELECT f.ordinal
+             FROM findings f
+             WHERE EXISTS (
+               SELECT 1 FROM finding_mods fm
+               WHERE fm.finding_ordinal = f.ordinal
+                 AND fm.package_id = ?
+             )
+             ORDER BY f.ordinal",
+        )
+        .unwrap()
+        .query_map(["mod.alpha"], |row| row.get::<_, i64>(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let expected_exists_mod_alpha_ordinals: Vec<i64> = rows
+        .iter()
+        .filter_map(|(ordinal, _, _, _, _, _, payload)| {
+            expected_membership(payload)
+                .iter()
+                .any(|package_id| package_id == "mod.alpha")
+                .then_some(*ordinal)
+        })
+        .collect();
+    assert_eq!(
+        exists_mod_alpha_ordinals,
+        expected_exists_mod_alpha_ordinals
+    );
 
     let empty_report = JsonReport::build(
         ReportMetadata {

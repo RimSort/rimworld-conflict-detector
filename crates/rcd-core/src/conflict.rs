@@ -685,8 +685,15 @@ mod tests {
             ),
         ];
 
+        let overlap_inputs = difficult_overlap_inputs();
+        assert_eq!(
+            overlap_inputs.len(),
+            baseline.len(),
+            "difficult overlap fixture/control length mismatch"
+        );
+
         for ((name, a, b), (expected_name, baseline_json)) in
-            difficult_overlap_inputs().into_iter().zip(baseline)
+            overlap_inputs.into_iter().zip(baseline)
         {
             assert_eq!(
                 name, expected_name,

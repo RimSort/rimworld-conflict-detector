@@ -131,7 +131,22 @@ fn sqlite_list_mods_rejects_before_resolution() {
     let output_path = dir.path().join("list.sqlite");
     let missing = dir.path().join("does-not-exist");
 
-    let out = rcd()
+    let no_output = rcd()
+        .args(["list-mods", "--format", "sqlite", "--dir"])
+        .arg(&missing)
+        .output()
+        .unwrap();
+    assert_eq!(no_output.status.code(), Some(2));
+    let no_output_stderr = String::from_utf8_lossy(&no_output.stderr);
+    assert!(no_output_stderr.to_lowercase().contains("sqlite"));
+    assert!(
+        !no_output_stderr.contains("does not exist"),
+        "list-mods should reject SQLite before path resolution: {no_output_stderr}"
+    );
+    assert!(!no_output_stderr.contains("panicked"));
+    assert!(!output_path.exists());
+
+    let with_output = rcd()
         .args(["list-mods", "--format", "sqlite", "--dir"])
         .arg(&missing)
         .args(["--output"])
@@ -139,14 +154,14 @@ fn sqlite_list_mods_rejects_before_resolution() {
         .output()
         .unwrap();
 
-    assert_eq!(out.status.code(), Some(2));
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.to_lowercase().contains("sqlite"));
+    assert_eq!(with_output.status.code(), Some(2));
+    let with_output_stderr = String::from_utf8_lossy(&with_output.stderr);
+    assert!(with_output_stderr.to_lowercase().contains("output"));
     assert!(
-        !stderr.contains("does not exist"),
-        "list-mods should reject SQLite before path resolution: {stderr}"
+        !with_output_stderr.contains("does not exist"),
+        "list-mods should reject --output before path resolution: {with_output_stderr}"
     );
-    assert!(!stderr.contains("panicked"));
+    assert!(!with_output_stderr.contains("panicked"));
     assert!(!output_path.exists());
 }
 

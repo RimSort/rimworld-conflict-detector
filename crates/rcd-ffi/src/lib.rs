@@ -797,6 +797,71 @@ mod tests {
     }
 
     #[test]
+    fn sqlite_callback_stage_two_destination_race_preserves_sentinel_and_stops_before_completion() {
+        use std::cell::RefCell;
+
+        thread_local! {
+            static PROGRESS: RefCell<Vec<(u32, u32, String)>> = const { RefCell::new(Vec::new()) };
+            static CALLBACK_IO_ERRORS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+            static CALLBACK_OUTPUT_PATH: RefCell<Option<std::path::PathBuf>> = const { RefCell::new(None) };
+        }
+
+        extern "C" fn create_destination_at_sqlite_stage(
+            current: u32,
+            total: u32,
+            phase: *const c_char,
+        ) {
+            let phase = unsafe { CStr::from_ptr(phase) }
+                .to_string_lossy()
+                .into_owned();
+            PROGRESS.with_borrow_mut(|events| events.push((current, total, phase.clone())));
+
+            if current == 2 && total == 3 && phase == "sqlite" {
+                CALLBACK_OUTPUT_PATH.with_borrow(|path| {
+                    if let Some(path) = path.as_ref()
+                        && let Err(error) = std::fs::write(path, b"callback-sentinel")
+                    {
+                        CALLBACK_IO_ERRORS.with_borrow_mut(|errors| errors.push(error.to_string()));
+                    }
+                });
+            }
+        }
+
+        let temp = TempDir::new();
+        let output = temp.path().join("created-during-callback.sqlite");
+        CALLBACK_OUTPUT_PATH.with_borrow_mut(|slot| *slot = Some(output.clone()));
+
+        let response = analyze_sqlite_raw(
+            serde_json::json!({"mod_paths": []}),
+            &output,
+            Some(create_destination_at_sqlite_stage),
+        );
+
+        assert!(
+            CALLBACK_IO_ERRORS.with_borrow(|errors| errors.is_empty()),
+            "callback file writes must succeed"
+        );
+        let events = PROGRESS.with_borrow_mut(std::mem::take);
+        assert_eq!(
+            events,
+            vec![
+                (0, 3, String::from("xml")),
+                (1, 3, String::from("harmony")),
+                (2, 3, String::from("sqlite")),
+            ]
+        );
+        assert!(
+            response["error"]
+                .as_str()
+                .unwrap()
+                .contains("destination already exists")
+        );
+        assert_eq!(std::fs::read(&output).unwrap(), b"callback-sentinel");
+
+        CALLBACK_OUTPUT_PATH.with_borrow_mut(|slot| *slot = None);
+    }
+
+    #[test]
     fn sqlite_distinct_outputs_can_run_concurrently() {
         let temp = TempDir::new();
         let first_output = temp.path().join("first.sqlite");

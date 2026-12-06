@@ -212,6 +212,25 @@ mod tests {
     }
 
     #[test]
+    fn xpaths_overlap_distinguishes_none_from_trailing_slash_empty_field() {
+        let whole_def = normalize_xpath("Defs/ThingDef[defName=\"Steel\"]");
+        let trailing_slash = normalize_xpath("Defs/ThingDef[defName=\"Steel\"]/");
+        let child = normalize_xpath("Defs/ThingDef[defName=\"Steel\"]/statBases");
+
+        assert_eq!(whole_def.field_path, None);
+        assert_eq!(trailing_slash.field_path.as_deref(), Some(""));
+
+        assert!(xpaths_overlap(&whole_def, &trailing_slash));
+        assert!(xpaths_overlap(&trailing_slash, &whole_def));
+
+        assert!(xpaths_overlap(&whole_def, &child));
+        assert!(xpaths_overlap(&child, &whole_def));
+
+        assert!(!xpaths_overlap(&trailing_slash, &child));
+        assert!(!xpaths_overlap(&child, &trailing_slash));
+    }
+
+    #[test]
     fn normalize_full_xpath() {
         let n = normalize_xpath("Defs/ThingDef[defName=\"Steel\"]/statBases/MaxHitPoints");
         assert_eq!(n.def_type, Some("ThingDef".into()));

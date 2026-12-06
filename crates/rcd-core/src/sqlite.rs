@@ -51,6 +51,16 @@ pub enum SqliteReportError {
     IntegerRange { field: &'static str, value: u128 },
 }
 
+/// Validates a requested SQLite output path before export.
+///
+/// Contract:
+/// - `output_path` must not be empty.
+/// - The absolute path must be representable as UTF-8.
+/// - The parent directory must already exist and be a directory.
+/// - The final destination must not already exist.
+///
+/// This check is advisory for races: publication performs a second no-clobber
+/// check and still fails if another writer creates the destination later.
 pub fn validate_output_path(output_path: &Path) -> Result<PathBuf, SqliteReportError> {
     if output_path.as_os_str().is_empty() {
         return Err(SqliteReportError::InvalidOutput(
@@ -105,6 +115,16 @@ pub fn validate_output_path(output_path: &Path) -> Result<PathBuf, SqliteReportE
     Ok(absolute)
 }
 
+/// Exports a completed [`JsonReport`] to a versioned SQLite artifact.
+///
+/// Lifecycle:
+/// 1. Validate path constraints with [`validate_output_path`].
+/// 2. Write to a same-directory staging file.
+/// 3. Commit schema/data/indexes and close the SQLite connection.
+/// 4. Publish with no-clobber semantics.
+///
+/// If publication succeeds, callers receive a compact artifact manifest.
+/// If publication fails, no partial destination is published.
 pub fn write_report(
     report: &JsonReport,
     output_path: &Path,

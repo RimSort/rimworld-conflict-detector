@@ -57,3 +57,4 @@
 - Clarify that the FFI progress callback's phase pointer is valid only during the synchronous callback.
 - Document conservative static treatment of `PatchOperationSequence.success` rather than simulating runtime outcomes.
 - Document uncapped input/report memory risks, the 64-level patch-operation limit, and implicit fallback across version, `Common/`, and the mod root.
+- Expand SQLite/FFI operational docs with self-contained C declarations, callback/input lifetime rules, no-clobber output path constraints, and publication-versus-delivery behavior for manifest write/flush failures.
