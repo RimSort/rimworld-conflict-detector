@@ -305,33 +305,75 @@ mod tests {
         ))
     }
 
+    fn write_manual_only_fixture(path: &std::path::Path) {
+        use dotnetdll::prelude::*;
+
+        let mut resolution = Resolution::new(Module::new("ManualOnlyFixture.dll"));
+        resolution.assembly = Some(Assembly::new("ManualOnlyFixture"));
+
+        let fixture_type =
+            resolution.push_type_definition(TypeDefinition::new(None, "ManualOnlyHolder"));
+        let _method = resolution.push_method(
+            fixture_type,
+            Method::new(
+                Accessibility::Public,
+                msig! { static void () },
+                "EmitHints",
+                Some(body::Method::new(asm! {
+                    load_string "ManualOnlyFirstHint";
+                    Pop;
+                    load_string "ManualOnlySecondHint";
+                    Pop;
+                    load_string "ManualOnlyFirstHint";
+                    Pop;
+                    load_string "manualLowerIgnored";
+                    Pop;
+                    load_string "HAS SPACE";
+                    Pop;
+                    Return;
+                })),
+            ),
+        );
+
+        let bytes = resolution
+            .write(WriteOptions {
+                is_32_bit: false,
+                is_executable: false,
+            })
+            .unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    fn manual_fixture_path() -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ManualOnlyFixture.dll");
+        write_manual_only_fixture(&path);
+        (dir, path)
+    }
+
     fn patch_projection(
         patch: &DiscoveredPatch,
     ) -> (
-        String,
-        String,
+        Option<String>,
+        Option<String>,
         Option<Vec<String>>,
         i32,
         Vec<String>,
         Vec<String>,
         bool,
         String,
+        String,
     ) {
         (
-            patch
-                .target_type
-                .clone()
-                .unwrap_or_else(|| "<none>".to_string()),
-            patch
-                .target_method
-                .clone()
-                .unwrap_or_else(|| "<none>".to_string()),
+            patch.target_type.clone(),
+            patch.target_method.clone(),
             patch.parameter_types.clone(),
             patch.priority,
             patch.before.clone(),
             patch.after.clone(),
             patch.returns_bool,
             format!("{:?}", patch.patch_kind),
+            patch.dll_name.clone(),
         )
     }
 
@@ -340,6 +382,32 @@ mod tests {
             hint.possible_type.clone(),
             hint.possible_method.clone(),
             hint.dll_name.clone(),
+        )
+    }
+
+    fn diagnostic_projection(
+        diagnostic: &rcd_core::Diagnostic,
+    ) -> (
+        Option<String>,
+        rcd_core::Severity,
+        String,
+        rcd_core::DiagnosticSource,
+        bool,
+        Option<String>,
+        Vec<(String, String)>,
+    ) {
+        (
+            diagnostic.affected_mod.clone(),
+            diagnostic.severity,
+            diagnostic.message.clone(),
+            diagnostic.source.clone(),
+            diagnostic.analysis_incomplete,
+            diagnostic.code.clone(),
+            diagnostic
+                .params
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
         )
     }
 
@@ -352,48 +420,52 @@ mod tests {
             projected,
             vec![
                 (
-                    "System.String".to_string(),
-                    "IsNullOrEmpty".to_string(),
+                    Some("System.String".to_string()),
+                    Some("IsNullOrEmpty".to_string()),
                     None,
                     600,
                     vec!["other.mod".to_string()],
                     vec!["dependency.mod".to_string()],
                     false,
                     "Prefix".to_string(),
+                    "TestPatches.dll".to_string(),
                 ),
                 (
-                    "System.String".to_string(),
-                    "Concat".to_string(),
+                    Some("System.String".to_string()),
+                    Some("Concat".to_string()),
                     None,
                     400,
                     vec![],
                     vec![],
                     true,
                     "Prefix".to_string(),
+                    "TestPatches.dll".to_string(),
                 ),
                 (
-                    "System.String".to_string(),
-                    "Concat".to_string(),
+                    Some("System.String".to_string()),
+                    Some("Concat".to_string()),
                     None,
                     400,
                     vec![],
                     vec![],
                     false,
                     "Postfix".to_string(),
+                    "TestPatches.dll".to_string(),
                 ),
                 (
-                    "<none>".to_string(),
-                    "Add".to_string(),
+                    None,
+                    Some("Add".to_string()),
                     None,
                     400,
                     vec![],
                     vec![],
                     true,
                     "Prefix".to_string(),
+                    "TestPatches.dll".to_string(),
                 ),
                 (
-                    "System.String".to_string(),
-                    "Format".to_string(),
+                    Some("System.String".to_string()),
+                    Some("Format".to_string()),
                     Some(vec![
                         "System.String".to_string(),
                         "System.Object".to_string()
@@ -403,16 +475,18 @@ mod tests {
                     vec![],
                     true,
                     "Prefix".to_string(),
+                    "TestPatches.dll".to_string(),
                 ),
                 (
-                    "<none>".to_string(),
-                    "<none>".to_string(),
+                    None,
+                    None,
                     None,
                     400,
                     vec![],
                     vec![],
                     true,
                     "Prefix".to_string(),
+                    "TestPatches.dll".to_string(),
                 ),
             ],
         );
@@ -420,42 +494,129 @@ mod tests {
 
     #[test]
     fn wrapper_manual_projection_snapshot_is_stable() {
-        let hints = crate::manual::detect_manual_patches(&fixture_dll_path()).unwrap();
+        let (_manual_fixture_dir, manual_fixture_path) = manual_fixture_path();
+
+        let hints = crate::manual::detect_manual_patches(&manual_fixture_path).unwrap();
         let projected: Vec<_> = hints.iter().map(manual_projection).collect();
 
-        assert_eq!(projected, Vec::<(Option<String>, String, String)>::new());
-    }
+        assert_eq!(
+            projected,
+            vec![
+                (
+                    None,
+                    "ManualOnlyFirstHint".to_string(),
+                    "ManualOnlyFixture.dll".to_string(),
+                ),
+                (
+                    None,
+                    "ManualOnlySecondHint".to_string(),
+                    "ManualOnlyFixture.dll".to_string(),
+                ),
+                (
+                    None,
+                    "ManualOnlyFirstHint".to_string(),
+                    "ManualOnlyFixture.dll".to_string(),
+                ),
+            ]
+        );
 
-    fn diagnostic_codes(diags: &[rcd_core::Diagnostic]) -> Vec<&str> {
-        diags
-            .iter()
-            .map(|d| d.code.as_deref().unwrap_or("<none>"))
-            .collect()
+        let attribute_patches =
+            crate::attributes::parse_harmony_patches(&manual_fixture_path).unwrap();
+        assert!(attribute_patches.is_empty());
     }
 
     #[test]
     fn borrowed_extractors_match_public_wrappers_for_fixture() {
         use dotnetdll::prelude::{ReadOptions, Resolution};
 
-        let dll_path = fixture_dll_path();
-        let bytes = std::fs::read(&dll_path).unwrap();
-        let resolution = Resolution::parse(&bytes, ReadOptions::default()).unwrap();
+        let attribute_dll_path = fixture_dll_path();
+        let attribute_bytes = std::fs::read(&attribute_dll_path).unwrap();
+        let attribute_resolution =
+            Resolution::parse(&attribute_bytes, ReadOptions::default()).unwrap();
 
         let borrowed_patches =
-            crate::attributes::extract_harmony_patches(&resolution, "TestPatches.dll");
-        let wrapper_patches = crate::attributes::parse_harmony_patches(&dll_path).unwrap();
+            crate::attributes::extract_harmony_patches(&attribute_resolution, "TestPatches.dll");
+        let wrapper_patches =
+            crate::attributes::parse_harmony_patches(&attribute_dll_path).unwrap();
         let borrowed_patch_projection: Vec<_> =
             borrowed_patches.iter().map(patch_projection).collect();
         let wrapper_patch_projection: Vec<_> =
             wrapper_patches.iter().map(patch_projection).collect();
         assert_eq!(borrowed_patch_projection, wrapper_patch_projection);
 
-        let borrowed_hints = crate::manual::extract_manual_hints(&resolution, "TestPatches.dll");
-        let wrapper_hints = crate::manual::detect_manual_patches(&dll_path).unwrap();
+        let (_manual_fixture_dir, manual_dll_path) = manual_fixture_path();
+        let manual_bytes = std::fs::read(&manual_dll_path).unwrap();
+        let manual_resolution = Resolution::parse(&manual_bytes, ReadOptions::default()).unwrap();
+
+        let borrowed_hints =
+            crate::manual::extract_manual_hints(&manual_resolution, "ManualOnlyFixture.dll");
+        let wrapper_hints = crate::manual::detect_manual_patches(&manual_dll_path).unwrap();
         let borrowed_hint_projection: Vec<_> =
             borrowed_hints.iter().map(manual_projection).collect();
         let wrapper_hint_projection: Vec<_> = wrapper_hints.iter().map(manual_projection).collect();
         assert_eq!(borrowed_hint_projection, wrapper_hint_projection);
+
+        let mod_entry = rcd_core::Mod {
+            package_id: "example.mod".to_string(),
+            name: "Example".to_string(),
+            author: None,
+            is_base_content: false,
+            root_path: manual_dll_path.parent().unwrap().to_path_buf(),
+            supported_versions: vec![],
+            dependencies: vec![],
+            incompatibilities: vec![],
+            load_before: vec![],
+            load_after: vec![],
+            force_load_before: vec![],
+            force_load_after: vec![],
+            defs_paths: vec![],
+            patches_paths: vec![],
+            assemblies_paths: vec![manual_dll_path.parent().unwrap().to_path_buf()],
+        };
+        let detector = crate::HarmonyDetector;
+        let (_conflicts, diagnostics) = rcd_core::Detector::analyze(&detector, &[mod_entry], None);
+        let projected_diagnostics: Vec<_> = diagnostics.iter().map(diagnostic_projection).collect();
+        assert_eq!(
+            projected_diagnostics,
+            vec![
+                (
+                    Some("example.mod".to_string()),
+                    rcd_core::Severity::Info,
+                    "Possible manual patch hint in ManualOnlyFixture.dll: ManualOnlyFirstHint (best-effort heuristic, may be a false positive)".to_string(),
+                    rcd_core::DiagnosticSource::DllParsing,
+                    false,
+                    Some("manual_patch_hint".to_string()),
+                    vec![
+                        ("dll".to_string(), "ManualOnlyFixture.dll".to_string()),
+                        ("method".to_string(), "ManualOnlyFirstHint".to_string()),
+                    ],
+                ),
+                (
+                    Some("example.mod".to_string()),
+                    rcd_core::Severity::Info,
+                    "Possible manual patch hint in ManualOnlyFixture.dll: ManualOnlySecondHint (best-effort heuristic, may be a false positive)".to_string(),
+                    rcd_core::DiagnosticSource::DllParsing,
+                    false,
+                    Some("manual_patch_hint".to_string()),
+                    vec![
+                        ("dll".to_string(), "ManualOnlyFixture.dll".to_string()),
+                        ("method".to_string(), "ManualOnlySecondHint".to_string()),
+                    ],
+                ),
+                (
+                    Some("example.mod".to_string()),
+                    rcd_core::Severity::Info,
+                    "Possible manual patch hint in ManualOnlyFixture.dll: ManualOnlyFirstHint (best-effort heuristic, may be a false positive)".to_string(),
+                    rcd_core::DiagnosticSource::DllParsing,
+                    false,
+                    Some("manual_patch_hint".to_string()),
+                    vec![
+                        ("dll".to_string(), "ManualOnlyFixture.dll".to_string()),
+                        ("method".to_string(), "ManualOnlyFirstHint".to_string()),
+                    ],
+                ),
+            ]
+        );
     }
 
     #[test]
@@ -470,23 +631,39 @@ mod tests {
             &super::AssemblyFailure::Read(io::Error::new(io::ErrorKind::NotFound, "missing dll")),
         );
         assert_eq!(
-            diagnostic_codes(&read_diags),
-            vec!["harmony_parse_failure", "manual_dll_read_failure"]
+            read_diags.iter().map(diagnostic_projection).collect::<Vec<_>>(),
+            vec![
+                (
+                    Some("example.mod".to_string()),
+                    rcd_core::Severity::Warning,
+                    "Failed to parse Harmony patches from missing.dll: I/O error: missing dll"
+                        .to_string(),
+                    rcd_core::DiagnosticSource::DllParsing,
+                    true,
+                    Some("harmony_parse_failure".to_string()),
+                    vec![
+                        ("detail".to_string(), "I/O error: missing dll".to_string()),
+                        ("dll".to_string(), "missing.dll".to_string()),
+                    ],
+                ),
+                (
+                    Some("example.mod".to_string()),
+                    rcd_core::Severity::Warning,
+                    "Failed to read DLL for manual patch detection /missing/path/missing.dll: missing dll"
+                        .to_string(),
+                    rcd_core::DiagnosticSource::DllParsing,
+                    true,
+                    Some("manual_dll_read_failure".to_string()),
+                    vec![
+                        ("detail".to_string(), "missing dll".to_string()),
+                        (
+                            "path".to_string(),
+                            "/missing/path/missing.dll".to_string(),
+                        ),
+                    ],
+                ),
+            ]
         );
-        assert_eq!(read_diags[0].source, rcd_core::DiagnosticSource::DllParsing);
-        assert_eq!(read_diags[0].severity, rcd_core::Severity::Warning);
-        assert!(read_diags[0].analysis_incomplete);
-        assert!(read_diags[0].message.contains("I/O error:"));
-        assert_eq!(read_diags[0].params["dll"], "missing.dll");
-        assert!(read_diags[0].params["detail"].contains("I/O error:"));
-        assert_eq!(read_diags[1].source, rcd_core::DiagnosticSource::DllParsing);
-        assert_eq!(read_diags[1].severity, rcd_core::Severity::Warning);
-        assert!(read_diags[1].analysis_incomplete);
-        assert_eq!(
-            read_diags[1].params["path"],
-            missing_path.display().to_string()
-        );
-        assert_eq!(read_diags[1].params["detail"], "missing dll");
 
         let parse_diags = super::shared_failure_diagnostics(
             "example.mod",
@@ -494,12 +671,27 @@ mod tests {
             &super::AssemblyFailure::Parse("bad metadata".to_string()),
         );
         assert_eq!(
-            diagnostic_codes(&parse_diags),
-            vec!["harmony_parse_failure"]
+            parse_diags
+                .iter()
+                .map(diagnostic_projection)
+                .collect::<Vec<_>>(),
+            vec![(
+                Some("example.mod".to_string()),
+                rcd_core::Severity::Warning,
+                "Failed to parse Harmony patches from invalid.dll: DLL parse error: bad metadata"
+                    .to_string(),
+                rcd_core::DiagnosticSource::DllParsing,
+                true,
+                Some("harmony_parse_failure".to_string()),
+                vec![
+                    (
+                        "detail".to_string(),
+                        "DLL parse error: bad metadata".to_string(),
+                    ),
+                    ("dll".to_string(), "invalid.dll".to_string()),
+                ],
+            ),]
         );
-        assert_eq!(parse_diags[0].params["dll"], "invalid.dll");
-        assert!(parse_diags[0].message.contains("DLL parse error:"));
-        assert!(parse_diags[0].params["detail"].contains("DLL parse error:"));
 
         let panic_diags = super::shared_failure_diagnostics(
             "example.mod",
@@ -507,83 +699,183 @@ mod tests {
             &super::AssemblyFailure::ParsePanic,
         );
         assert_eq!(
-            diagnostic_codes(&panic_diags),
-            vec!["harmony_parse_panic", "manual_dll_scan_panic"]
+            panic_diags.iter().map(diagnostic_projection).collect::<Vec<_>>(),
+            vec![
+                (
+                    Some("example.mod".to_string()),
+                    rcd_core::Severity::Warning,
+                    "DLL parser panicked while parsing panic.dll (dotnetdll crash caught)"
+                        .to_string(),
+                    rcd_core::DiagnosticSource::DllParsing,
+                    true,
+                    Some("harmony_parse_panic".to_string()),
+                    vec![("dll".to_string(), "panic.dll".to_string())],
+                ),
+                (
+                    Some("example.mod".to_string()),
+                    rcd_core::Severity::Warning,
+                    "Manual patch detection panicked while scanning /tmp/panic.dll (caught; results for this DLL may be incomplete)"
+                        .to_string(),
+                    rcd_core::DiagnosticSource::DllParsing,
+                    true,
+                    Some("manual_dll_scan_panic".to_string()),
+                    vec![("path".to_string(), "/tmp/panic.dll".to_string())],
+                ),
+            ]
         );
-        assert_eq!(panic_diags[0].params["dll"], "panic.dll");
-        assert_eq!(panic_diags[1].params["path"], "/tmp/panic.dll");
     }
 
     #[test]
     fn extraction_panics_do_not_suppress_other_pass_outputs() {
         use dotnetdll::prelude::{ReadOptions, Resolution};
 
-        let dll_path = fixture_dll_path();
-        let bytes = std::fs::read(&dll_path).unwrap();
-        let resolution = Resolution::parse(&bytes, ReadOptions::default()).unwrap();
-
-        let manual_hint = crate::manual::ManualPatchHint {
-            possible_type: Some("TestPatches.ManualOnly".to_string()),
-            possible_method: "ManualOnlyMethod".to_string(),
-            dll_name: "TestPatches.dll".to_string(),
-        };
+        let (_manual_fixture_dir, manual_dll_path) = manual_fixture_path();
+        let manual_bytes = std::fs::read(&manual_dll_path).unwrap();
+        let manual_resolution = Resolution::parse(&manual_bytes, ReadOptions::default()).unwrap();
 
         let (patches_attr_panics, hints_attr_panics, diags_attr_panics) =
             super::run_extractors_with_resolution(
                 "example.mod",
-                &dll_path,
-                &resolution,
-                "TestPatches.dll",
+                &manual_dll_path,
+                &manual_resolution,
+                "ManualOnlyFixture.dll",
                 |_resolution, _dll_name| -> Vec<crate::attributes::DiscoveredPatch> {
                     panic!("attribute panic")
                 },
-                |_resolution, _dll_name| vec![manual_hint.clone()],
+                crate::manual::extract_manual_hints,
             );
         assert!(patches_attr_panics.is_empty());
         let projected_hints_attr_panics: Vec<_> =
             hints_attr_panics.iter().map(manual_projection).collect();
         assert_eq!(
             projected_hints_attr_panics,
-            vec![manual_projection(&manual_hint)]
-        );
-        assert_eq!(
-            diagnostic_codes(&diags_attr_panics),
-            vec!["harmony_parse_panic"]
+            vec![
+                (
+                    None,
+                    "ManualOnlyFirstHint".to_string(),
+                    "ManualOnlyFixture.dll".to_string(),
+                ),
+                (
+                    None,
+                    "ManualOnlySecondHint".to_string(),
+                    "ManualOnlyFixture.dll".to_string(),
+                ),
+                (
+                    None,
+                    "ManualOnlyFirstHint".to_string(),
+                    "ManualOnlyFixture.dll".to_string(),
+                ),
+            ]
         );
 
-        let patch = crate::attributes::DiscoveredPatch {
-            target_type: Some("System.String".to_string()),
-            target_method: Some("Concat".to_string()),
-            parameter_types: None,
-            patch_kind: rcd_core::conflict::HarmonyPatchKind::Prefix,
-            priority: 400,
-            before: vec![],
-            after: vec![],
-            returns_bool: true,
-            dll_name: "TestPatches.dll".to_string(),
-        };
+        let mut final_attr_diagnostics = diags_attr_panics.clone();
+        final_attr_diagnostics.extend(
+            hints_attr_panics
+                .iter()
+                .map(|hint| super::manual_hint_diagnostic("example.mod", hint)),
+        );
+        assert_eq!(
+            final_attr_diagnostics
+                .iter()
+                .map(diagnostic_projection)
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    Some("example.mod".to_string()),
+                    rcd_core::Severity::Warning,
+                    "DLL parser panicked while parsing ManualOnlyFixture.dll (dotnetdll crash caught)"
+                        .to_string(),
+                    rcd_core::DiagnosticSource::DllParsing,
+                    true,
+                    Some("harmony_parse_panic".to_string()),
+                    vec![(
+                        "dll".to_string(),
+                        "ManualOnlyFixture.dll".to_string(),
+                    )],
+                ),
+                (
+                    Some("example.mod".to_string()),
+                    rcd_core::Severity::Info,
+                    "Possible manual patch hint in ManualOnlyFixture.dll: ManualOnlyFirstHint (best-effort heuristic, may be a false positive)".to_string(),
+                    rcd_core::DiagnosticSource::DllParsing,
+                    false,
+                    Some("manual_patch_hint".to_string()),
+                    vec![
+                        ("dll".to_string(), "ManualOnlyFixture.dll".to_string()),
+                        ("method".to_string(), "ManualOnlyFirstHint".to_string()),
+                    ],
+                ),
+                (
+                    Some("example.mod".to_string()),
+                    rcd_core::Severity::Info,
+                    "Possible manual patch hint in ManualOnlyFixture.dll: ManualOnlySecondHint (best-effort heuristic, may be a false positive)".to_string(),
+                    rcd_core::DiagnosticSource::DllParsing,
+                    false,
+                    Some("manual_patch_hint".to_string()),
+                    vec![
+                        ("dll".to_string(), "ManualOnlyFixture.dll".to_string()),
+                        ("method".to_string(), "ManualOnlySecondHint".to_string()),
+                    ],
+                ),
+                (
+                    Some("example.mod".to_string()),
+                    rcd_core::Severity::Info,
+                    "Possible manual patch hint in ManualOnlyFixture.dll: ManualOnlyFirstHint (best-effort heuristic, may be a false positive)".to_string(),
+                    rcd_core::DiagnosticSource::DllParsing,
+                    false,
+                    Some("manual_patch_hint".to_string()),
+                    vec![
+                        ("dll".to_string(), "ManualOnlyFixture.dll".to_string()),
+                        ("method".to_string(), "ManualOnlyFirstHint".to_string()),
+                    ],
+                ),
+            ]
+        );
+
+        let attribute_dll_path = fixture_dll_path();
+        let attribute_bytes = std::fs::read(&attribute_dll_path).unwrap();
+        let attribute_resolution =
+            Resolution::parse(&attribute_bytes, ReadOptions::default()).unwrap();
 
         let (patches_manual_panics, hints_manual_panics, diags_manual_panics) =
             super::run_extractors_with_resolution(
                 "example.mod",
-                &dll_path,
-                &resolution,
+                &attribute_dll_path,
+                &attribute_resolution,
                 "TestPatches.dll",
-                |_resolution, _dll_name| vec![patch.clone()],
+                crate::attributes::extract_harmony_patches,
                 |_resolution, _dll_name| -> Vec<crate::manual::ManualPatchHint> {
                     panic!("manual panic")
                 },
             );
         let projected_patches_manual_panics: Vec<_> =
             patches_manual_panics.iter().map(patch_projection).collect();
-        assert_eq!(
-            projected_patches_manual_panics,
-            vec![patch_projection(&patch)]
-        );
+        let expected_attribute_patches: Vec<_> =
+            crate::attributes::parse_harmony_patches(&attribute_dll_path)
+                .unwrap()
+                .iter()
+                .map(patch_projection)
+                .collect();
+        assert_eq!(projected_patches_manual_panics, expected_attribute_patches);
         assert!(hints_manual_panics.is_empty());
+
+        let attribute_path = attribute_dll_path.display().to_string();
         assert_eq!(
-            diagnostic_codes(&diags_manual_panics),
-            vec!["manual_dll_scan_panic"]
+            diags_manual_panics
+                .iter()
+                .map(diagnostic_projection)
+                .collect::<Vec<_>>(),
+            vec![(
+                Some("example.mod".to_string()),
+                rcd_core::Severity::Warning,
+                format!(
+                    "Manual patch detection panicked while scanning {attribute_path} (caught; results for this DLL may be incomplete)"
+                ),
+                rcd_core::DiagnosticSource::DllParsing,
+                true,
+                Some("manual_dll_scan_panic".to_string()),
+                vec![("path".to_string(), attribute_path)],
+            ),]
         );
     }
 
@@ -594,9 +886,43 @@ mod tests {
         let missing = tempdir().unwrap().path().join("missing.dll");
         let (missing_patches, missing_diags) = super::analyze_assembly(&missing, "example.mod");
         assert!(missing_patches.is_empty());
+        let missing_path = missing.display().to_string();
+        let missing_detail = std::fs::read(&missing).unwrap_err().to_string();
         assert_eq!(
-            diagnostic_codes(&missing_diags),
-            vec!["harmony_parse_failure", "manual_dll_read_failure"]
+            missing_diags
+                .iter()
+                .map(diagnostic_projection)
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    Some("example.mod".to_string()),
+                    rcd_core::Severity::Warning,
+                    format!(
+                        "Failed to parse Harmony patches from missing.dll: I/O error: {missing_detail}"
+                    ),
+                    rcd_core::DiagnosticSource::DllParsing,
+                    true,
+                    Some("harmony_parse_failure".to_string()),
+                    vec![
+                        ("detail".to_string(), format!("I/O error: {missing_detail}"),),
+                        ("dll".to_string(), "missing.dll".to_string()),
+                    ],
+                ),
+                (
+                    Some("example.mod".to_string()),
+                    rcd_core::Severity::Warning,
+                    format!(
+                        "Failed to read DLL for manual patch detection {missing_path}: {missing_detail}"
+                    ),
+                    rcd_core::DiagnosticSource::DllParsing,
+                    true,
+                    Some("manual_dll_read_failure".to_string()),
+                    vec![
+                        ("detail".to_string(), missing_detail.clone()),
+                        ("path".to_string(), missing_path),
+                    ],
+                ),
+            ]
         );
 
         let dir = tempdir().unwrap();
@@ -606,8 +932,28 @@ mod tests {
             super::analyze_assembly(&invalid_path, "example.mod");
         assert!(invalid_patches.is_empty());
         assert_eq!(
-            diagnostic_codes(&invalid_diags),
-            vec!["harmony_parse_failure"]
+            invalid_diags
+                .iter()
+                .map(diagnostic_projection)
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    Some("example.mod".to_string()),
+                    rcd_core::Severity::Warning,
+                    "Failed to parse Harmony patches from invalid.dll: DLL parse error: PE parsing: Could not read file magic"
+                        .to_string(),
+                    rcd_core::DiagnosticSource::DllParsing,
+                    true,
+                    Some("harmony_parse_failure".to_string()),
+                    vec![
+                        (
+                            "detail".to_string(),
+                            "DLL parse error: PE parsing: Could not read file magic".to_string(),
+                        ),
+                        ("dll".to_string(), "invalid.dll".to_string()),
+                    ],
+                ),
+            ]
         );
     }
 
@@ -615,21 +961,53 @@ mod tests {
     fn missing_manual_dll_produces_incomplete_warning() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("missing.dll");
-        let error = std::fs::read(&path).unwrap_err();
+        let detail = std::fs::read(&path).unwrap_err().to_string();
 
         let diagnostics = super::shared_failure_diagnostics(
             "example.mod",
             &path,
-            &super::AssemblyFailure::Read(error),
+            &super::AssemblyFailure::Read(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                detail.clone(),
+            )),
         );
-        assert_eq!(diagnostics.len(), 2);
-        let manual = &diagnostics[1];
-        assert_eq!(manual.code.as_deref(), Some("manual_dll_read_failure"));
-        assert_eq!(manual.params["path"], path.display().to_string());
-        assert!(!manual.params["detail"].is_empty());
-        assert_eq!(manual.severity, rcd_core::Severity::Warning);
-        assert!(manual.analysis_incomplete);
-        assert!(manual.message.contains(&path.display().to_string()));
+        assert_eq!(
+            diagnostics
+                .iter()
+                .map(diagnostic_projection)
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    Some("example.mod".to_string()),
+                    rcd_core::Severity::Warning,
+                    format!(
+                        "Failed to parse Harmony patches from missing.dll: I/O error: {detail}"
+                    ),
+                    rcd_core::DiagnosticSource::DllParsing,
+                    true,
+                    Some("harmony_parse_failure".to_string()),
+                    vec![
+                        ("detail".to_string(), format!("I/O error: {detail}")),
+                        ("dll".to_string(), "missing.dll".to_string()),
+                    ],
+                ),
+                (
+                    Some("example.mod".to_string()),
+                    rcd_core::Severity::Warning,
+                    format!(
+                        "Failed to read DLL for manual patch detection {}: {detail}",
+                        path.display()
+                    ),
+                    rcd_core::DiagnosticSource::DllParsing,
+                    true,
+                    Some("manual_dll_read_failure".to_string()),
+                    vec![
+                        ("detail".to_string(), detail),
+                        ("path".to_string(), path.display().to_string()),
+                    ],
+                ),
+            ]
+        );
     }
 
     #[cfg(unix)]
