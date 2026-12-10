@@ -67,7 +67,20 @@ fn assert_completed_report(path: &Path) {
 #[test]
 fn sqlite_scan_outputs_manifest_and_queryable_report() {
     let output_dir = tempfile::tempdir().unwrap();
-    let sqlite_path = output_dir.path().join("scan.sqlite");
+    let sqlite_path = {
+        #[cfg(unix)]
+        {
+            let real_dir = output_dir.path().join("real");
+            let alias_dir = output_dir.path().join("alias");
+            fs::create_dir_all(&real_dir).unwrap();
+            std::os::unix::fs::symlink(&real_dir, &alias_dir).unwrap();
+            alias_dir.join("scan.sqlite")
+        }
+        #[cfg(not(unix))]
+        {
+            output_dir.path().join("scan.sqlite")
+        }
+    };
     let mod_a = fixtures_mod_path("mod_a");
     let mod_b = fixtures_mod_path("mod_b");
 
@@ -80,7 +93,7 @@ fn sqlite_scan_outputs_manifest_and_queryable_report() {
     assert_eq!(manifest["json_schema_version"], 3);
     assert_eq!(
         manifest["path"],
-        sqlite_path.canonicalize().unwrap().display().to_string()
+        std::path::absolute(&sqlite_path).unwrap().to_str().unwrap()
     );
     assert!(manifest["summary"]["total_mods"].as_u64().unwrap() >= 2);
 
