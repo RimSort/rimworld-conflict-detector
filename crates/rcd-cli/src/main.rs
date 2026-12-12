@@ -14,6 +14,7 @@ fn main() {
     let format = cli.format;
     let severity = cli.severity;
     let group_by = cli.group_by;
+    let output = cli.output;
 
     let use_color = match cli.color {
         args::ColorMode::Auto => std::io::stdout().is_terminal(),
@@ -36,12 +37,20 @@ fn main() {
             game_version,
             rimworld_path,
             use_color,
+            output,
         ),
         Commands::ListMods {
             input,
             game_version,
             rimworld_path,
-        } => run_list_mods(&format, input, game_version, rimworld_path, use_color),
+        } => run_list_mods(
+            &format,
+            input,
+            game_version,
+            rimworld_path,
+            use_color,
+            output,
+        ),
     };
 
     std::process::exit(exit_code);
@@ -80,7 +89,23 @@ fn run_scan(
     game_version: Option<String>,
     rimworld_path: Option<std::path::PathBuf>,
     use_color: bool,
+    output_path: Option<std::path::PathBuf>,
 ) -> i32 {
+    let sqlite_output_path = match validate_scan_output_args(format, output_path) {
+        Ok(path) => path,
+        Err(message) => {
+            eprintln!("Error: {message}");
+            return 2;
+        }
+    };
+
+    if let (OutputFormat::Sqlite, Some(path)) = (format, sqlite_output_path.as_ref())
+        && let Err(error) = rcd_core::sqlite::validate_output_path(path)
+    {
+        eprintln!("Error: {error}");
+        return 2;
+    }
+
     // Resolve mods based on input mode
     let resolved = resolve_mods(
         input,
@@ -139,7 +164,60 @@ fn run_scan(
             );
             exit_code_for(&report)
         }
+        OutputFormat::Sqlite => {
+            let output_path = sqlite_output_path
+                .as_deref()
+                .expect("SQLite output path validated before scan");
+            let report = engine.analyze_json(
+                &resolved.mods,
+                resolved.load_order.as_ref(),
+                metadata,
+                resolved.diagnostics,
+                None,
+            );
+            let mut stdout = BufWriter::new(io::stdout().lock());
+            if let Err(error) = publish_and_emit_sqlite(&report, output_path, &mut stdout) {
+                eprintln!("Error: {error}");
+                return 2;
+            }
+            exit_code_for_parts(
+                report.metadata().mods_scanned.is_empty(),
+                !report.diagnostics().is_empty(),
+                report.has_errors(),
+                report.has_error_diagnostics(),
+            )
+        }
     }
+}
+
+fn validate_scan_output_args(
+    format: &OutputFormat,
+    output_path: Option<std::path::PathBuf>,
+) -> Result<Option<std::path::PathBuf>, String> {
+    match format {
+        OutputFormat::Sqlite => output_path
+            .map(Some)
+            .ok_or_else(|| "--output is required when --format sqlite is selected".to_owned()),
+        OutputFormat::Json | OutputFormat::Human => {
+            if output_path.is_some() {
+                Err("--output is only supported for scan --format sqlite".to_owned())
+            } else {
+                Ok(None)
+            }
+        }
+    }
+}
+
+fn publish_and_emit_sqlite(
+    report: &JsonReport,
+    output_path: &std::path::Path,
+    stdout: &mut impl Write,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let artifact = rcd_core::sqlite::write_report(report, output_path)?;
+    serde_json::to_writer(&mut *stdout, &artifact)?;
+    writeln!(stdout)?;
+    stdout.flush()?;
+    Ok(())
 }
 
 fn write_json_report(mut writer: impl Write, report: &JsonReport) -> io::Result<()> {
@@ -185,7 +263,18 @@ fn run_list_mods(
     game_version: Option<String>,
     rimworld_path: Option<std::path::PathBuf>,
     use_color: bool,
+    output_path: Option<std::path::PathBuf>,
 ) -> i32 {
+    if output_path.is_some() {
+        eprintln!("Error: --output is only supported for 'scan --format sqlite'");
+        return 2;
+    }
+
+    if matches!(format, OutputFormat::Sqlite) {
+        eprintln!("Error: SQLite format is only supported for the 'scan' command");
+        return 2;
+    }
+
     // Resolve mods - list-mods doesn't use ordered parameter
     let resolved = resolve_mods(
         input,
@@ -335,5 +424,168 @@ mod tests {
         // and is covered by resolve_from_dir_reports_nonexistent_directory_as_error.
         let empty_clean = Report::build(meta(vec![]), vec![], vec![]);
         assert_eq!(exit_code_for(&empty_clean), 0);
+    }
+
+    enum FailOn {
+        Write,
+        Flush,
+    }
+
+    struct FailingWriter {
+        fail_on: FailOn,
+        writes: Vec<u8>,
+        failure_observed: bool,
+    }
+
+    impl FailingWriter {
+        fn new(fail_on: FailOn) -> Self {
+            Self {
+                fail_on,
+                writes: Vec::new(),
+                failure_observed: false,
+            }
+        }
+    }
+
+    impl std::io::Write for FailingWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if matches!(self.fail_on, FailOn::Write) {
+                self.failure_observed = true;
+                return Err(io::Error::other("injected write failure"));
+            }
+            self.writes.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            if matches!(self.fail_on, FailOn::Flush) {
+                self.failure_observed = true;
+                return Err(io::Error::other("injected flush failure"));
+            }
+            Ok(())
+        }
+    }
+
+    fn fixture_mod_path(name: &str) -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("tests/fixtures/mods")
+            .join(name)
+    }
+
+    fn fixture_report() -> JsonReport {
+        let mods = vec![fixture_mod_path("mod_a"), fixture_mod_path("mod_b")];
+        let resolved = resolve::resolve_from_mod_paths(&mods, Some("1.5"), true);
+
+        let mut engine = Engine::new();
+        engine.add_detector(Box::new(rcd_xml::XmlDetector));
+        engine.add_detector(Box::new(rcd_harmony::HarmonyDetector));
+
+        let metadata = ReportMetadata {
+            timestamp: "fixed".to_owned(),
+            game_version: Some("1.5".to_owned()),
+            order_aware: resolved.load_order.is_some(),
+            mods_scanned: resolved
+                .mods
+                .iter()
+                .map(rcd_core::ModSummary::from)
+                .collect(),
+        };
+
+        engine.analyze_json(
+            &resolved.mods,
+            resolved.load_order.as_ref(),
+            metadata,
+            resolved.diagnostics,
+            None,
+        )
+    }
+
+    fn payloads(db: &rusqlite::Connection, table: &str) -> Vec<serde_json::Value> {
+        assert!(matches!(table, "findings" | "diagnostics"));
+        let mut statement = db
+            .prepare(&format!(
+                "SELECT payload_json FROM {table} ORDER BY ordinal ASC"
+            ))
+            .unwrap();
+        statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .map(|json| serde_json::from_str::<serde_json::Value>(&json.unwrap()).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn sqlite_manifest_failure_preserves_published_report() {
+        let report = fixture_report();
+        let expected = serde_json::to_value(&report).unwrap();
+
+        for fail_on in [FailOn::Write, FailOn::Flush] {
+            let dir = tempfile::tempdir().unwrap();
+            let destination = dir.path().join("report.sqlite");
+            let mut stdout = FailingWriter::new(fail_on);
+
+            assert!(publish_and_emit_sqlite(&report, &destination, &mut stdout).is_err());
+            assert!(stdout.failure_observed);
+            assert!(destination.is_file());
+
+            let db = rusqlite::Connection::open_with_flags(
+                &destination,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            assert_eq!(
+                db.query_row("SELECT status FROM report", [], |row| row
+                    .get::<_, String>(0))
+                    .unwrap(),
+                "complete"
+            );
+            assert_eq!(
+                db.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
+                    .unwrap(),
+                1
+            );
+
+            let metadata_json: String = db
+                .query_row("SELECT metadata_json FROM report", [], |row| row.get(0))
+                .unwrap();
+            let summary_json: String = db
+                .query_row("SELECT summary_json FROM report", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&metadata_json).unwrap(),
+                expected["metadata"]
+            );
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&summary_json).unwrap(),
+                expected["summary"]
+            );
+            assert_eq!(
+                payloads(&db, "findings"),
+                expected["conflicts"].as_array().unwrap().clone()
+            );
+            assert_eq!(
+                payloads(&db, "diagnostics"),
+                expected["diagnostics"].as_array().unwrap().clone()
+            );
+
+            let findings_count: i64 = db
+                .query_row("SELECT COUNT(*) FROM findings", [], |row| row.get(0))
+                .unwrap();
+            let diagnostics_count: i64 = db
+                .query_row("SELECT COUNT(*) FROM diagnostics", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(
+                findings_count as usize,
+                expected["conflicts"].as_array().unwrap().len()
+            );
+            assert_eq!(
+                diagnostics_count as usize,
+                expected["diagnostics"].as_array().unwrap().len()
+            );
+        }
     }
 }

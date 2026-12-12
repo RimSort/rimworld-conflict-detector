@@ -42,8 +42,9 @@ Input (mutually exclusive):
   --config <PATH>           Use RimWorld's ModsConfig.xml for active mod list & load order
 
 Output:
-  --format <human|json>     Output format (default: human)
-  --severity <error|warning|info>  Minimum severity to display in human output (default: info; JSON always emits everything; the trailing `Summary:` diagnostic counts are always totals)
+  --format <human|json|sqlite>  Output format (default: human)
+  --output <PATH>           Required for `scan --format sqlite`; rejected for human/json and for `list-mods`
+  --severity <error|warning|info>  Minimum severity to display in human output (default: info; JSON/SQLite always emit everything; the trailing `Summary:` diagnostic counts are always totals)
   --group-by <severity|mod> Grouping in human output (default: severity)
 
 Other:
@@ -123,6 +124,84 @@ its `xpath_same_def_non_overlap` tag and paired XPath expressions.
 Resolution diagnostics are included in this envelope rather than printed as
 non-JSON stderr text. The command retains its existing exit codes.
 
+### SQLite Output
+
+Runnable examples (choose one input selector):
+
+```bash
+rcd scan --dir ~/RimWorld/Mods --format sqlite --output ./report.sqlite
+rcd scan --mods ./ModA ./ModB --format sqlite --output ./report.sqlite
+rcd scan --config ~/.config/unity3d/Ludeon\ Studios/RimWorld/Config/ModsConfig.xml --format sqlite --output ./report.sqlite
+```
+
+Successful export writes a completed SQLite report and emits a compact JSON
+manifest to stdout:
+
+```json
+{"format":"sqlite","sqlite_schema_version":1,"json_schema_version":3,"path":"/abs/report.sqlite","summary":{...}}
+```
+
+Operational contract:
+
+- Destination must be UTF-8 representable and have an existing parent directory.
+- Export never overwrites an existing destination (including publish races).
+- The final manifest `path` is absolute.
+- Export publication is separate from manifest delivery: if publication succeeds
+  but writing/flushing stdout fails, CLI returns exit 2 and keeps the completed
+  database on disk.
+- `status = "complete"` means export finished; it does not imply analysis had no
+  diagnostics.
+
+SQLite output keeps the same finding/diagnostic payloads and exit-code ladder
+as JSON (`2 > 1 > 3 > 0`). `list-mods` does not support SQLite output.
+See `docs/sqlite-report-format.md` for schema/version checks, `analysis_incomplete`
+semantics, and query examples.
+
+### Native FFI entry points
+
+`rcd-ffi` exports two analysis entry points plus `rcd_free`:
+
+```c
+#include <stdint.h>
+
+typedef void (*ProgressCallback)(uint32_t current, uint32_t total, const char *phase);
+
+char *rcd_analyze(const char *config_json, ProgressCallback progress);
+char *rcd_analyze_to_sqlite(const char *config_json, const char *output_path, ProgressCallback progress);
+void rcd_free(char *ptr);
+```
+
+Both analysis functions return UTF-8 JSON and never return a null pointer.
+Call `rcd_free` exactly once for every returned pointer (success or error),
+using the same loaded library that allocated the pointer.
+
+Input/phase lifetime and callback rules:
+
+- `config_json` and `output_path` must be null-terminated UTF-8 strings.
+- Caller-owned input strings must remain valid for the full synchronous call.
+- Passing a null callback disables progress callbacks.
+- Callback `phase` is borrowed for that callback invocation only.
+
+Behavioral contract:
+
+- `rcd_analyze` keeps the existing full JSON report contract.
+- `rcd_analyze_to_sqlite` writes a completed SQLite artifact and returns only
+  the compact manifest (`format`, schema versions, absolute `path`, `summary`).
+  It does not include `conflicts` or `diagnostics` in successful responses.
+- Error envelopes are preserved: general failures return `{"error":"..."}`;
+  duplicate-package preparation failures return
+  `{"error":"...","diagnostics":[...]}` with the complete diagnostics list
+  in original order.
+
+Progress callback totals are unchanged for the legacy route and additive for
+SQLite export:
+
+- `rcd_analyze`: `(0,2,"xml")`, `(1,2,"harmony")`
+- `rcd_analyze_to_sqlite` success:
+  `(0,3,"xml")`, `(1,3,"harmony")`, `(2,3,"sqlite")`, `(3,3,"sqlite")`
+
+`(3,3,"sqlite")` is emitted only after successful publication.
+
 ### Folder and Patch Analysis Limits
 
 When a mod has `LoadFolders.xml`, folder selection uses the requested game
@@ -149,9 +228,24 @@ subtree while sibling operations are still analyzed, with a warning diagnostic.
 Patch analysis is static: `PatchOperationSequence` operations are treated as
 executing, and the sequence's `success` branch behavior is not evaluated.
 
+Harmony detector scans now read and parse each DLL once per detector pass, then
+run attribute extraction and manual-hint extraction as isolated sequential
+passes over the shared parsed metadata. Public path-based Harmony wrapper APIs
+remain available and still read/parse independently when called directly.
+
 ## Building
 
-Requires Rust 1.85+ (edition 2024).
+Requires Rust 1.89+ (edition 2024).
+
+SQLite export uses bundled SQLite via `rusqlite` and requires a working C
+compiler toolchain at build time. A separate runtime/system SQLite installation
+is not required.
+
+Core-library users can keep SQLite optional:
+
+```bash
+cargo check -p rcd-core --no-default-features
+```
 
 ```bash
 # Build everything

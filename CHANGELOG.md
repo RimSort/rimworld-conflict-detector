@@ -10,6 +10,9 @@
 
 ### Added
 
+- Add `scan --format sqlite --output <PATH>` completed-report export. Successful exports print a compact manifest (`format`, SQLite schema version, JSON schema version, absolute path, summary) while preserving existing scan exit-code precedence.
+- Add SQLite report schema v1 documentation (`docs/sqlite-report-format.md`) with compatibility checks, table/index contract, and read-only/query examples.
+- Add additive native `rcd_analyze_to_sqlite(config_json, output_path, progress)` handoff that preserves existing error ownership (`rcd_free`) and legacy preparation error envelopes while returning a compact SQLite artifact manifest on success.
 - Add optional, defaultable diagnostic `code` and named string `params` fields
   for metadata, load-order and folder resolution, XML reads, structural parsing,
   replacement reconstruction and skipped-def counts, DLL scanning, FFI
@@ -23,7 +26,12 @@
 
 ### Changed
 
+- Raise the documented supported Rust floor to 1.89+ and declare `workspace.package.rust-version = "1.89"` with member-manifest inheritance.
+- CLI `list-mods` rejects SQLite format early; `--output` is accepted only for `scan --format sqlite`.
 - CLI JSON scans and FFI JSON reports share repeated XPath overlap operation data instead of copying it into every finding. CLI JSON scans also write pretty JSON directly to stdout without building a second report-sized string. Report schema, ordering, and exit codes are unchanged.
+- Harmony detector DLL analysis now reads bytes and parses metadata once per DLL on the detector path, then runs isolated attribute and manual extraction passes over the shared parsed resolution while preserving legacy warning codes/messages/order and public path-wrapper behavior.
+- Def-wire serialization now uses a shared borrowed payload layout for both owned conflicts and compact XPath overlap rows, removing per-row owned overlap materialization while preserving canonical JSON field order, spellings, null handling, and severity derivation.
+- XPath field-path overlap comparison now uses split-iterator segment matching in the two-present-field branch, preserving existing segment-prefix semantics (including empty and trailing segments) without temporary segment vectors.
 
 ### Fixed
 
@@ -49,3 +57,4 @@
 - Clarify that the FFI progress callback's phase pointer is valid only during the synchronous callback.
 - Document conservative static treatment of `PatchOperationSequence.success` rather than simulating runtime outcomes.
 - Document uncapped input/report memory risks, the 64-level patch-operation limit, and implicit fallback across version, `Common/`, and the mod root.
+- Expand SQLite/FFI operational docs with self-contained C declarations, callback/input lifetime rules, no-clobber output path constraints, and publication-versus-delivery behavior for manifest write/flush failures.

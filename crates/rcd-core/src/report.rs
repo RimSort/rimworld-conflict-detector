@@ -6,6 +6,10 @@ use std::collections::HashSet;
 
 const SCHEMA_VERSION: u32 = 3;
 
+pub(crate) const fn canonical_schema_version() -> u32 {
+    SCHEMA_VERSION
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReportMetadata {
     pub timestamp: String,
@@ -148,6 +152,18 @@ impl JsonReport {
     pub fn has_error_diagnostics(&self) -> bool {
         has_error_diagnostics(&self.diagnostics)
     }
+
+    pub(crate) fn rows(&self) -> impl Iterator<Item = ReportRow<'_>> {
+        self.conflicts.iter().flat_map(JsonConflicts::rows)
+    }
+
+    pub(crate) fn summary(&self) -> &ReportSummary {
+        &self.summary
+    }
+
+    pub(crate) fn schema_version(&self) -> u32 {
+        canonical_schema_version()
+    }
 }
 
 impl Serialize for JsonReport {
@@ -190,7 +206,7 @@ impl JsonConflicts {
         self.prefix.len() + self.overlaps.iter().map(Vec::len).sum::<usize>() + self.suffix.len()
     }
 
-    fn rows(&self) -> impl Iterator<Item = ReportRow<'_>> {
+    pub(crate) fn rows(&self) -> impl Iterator<Item = ReportRow<'_>> {
         self.prefix
             .iter()
             .map(ReportRow::Owned)
@@ -221,9 +237,81 @@ impl Serialize for JsonRows<'_> {
     }
 }
 
-enum ReportRow<'a> {
+pub(crate) enum ReportRow<'a> {
     Owned(&'a Conflict),
     Overlap(&'a CompactXPathOverlap),
+}
+
+impl Serialize for ReportRow<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Owned(conflict) => conflict.serialize(serializer),
+            Self::Overlap(overlap) => overlap.serialize(serializer),
+        }
+    }
+}
+
+impl<'a> ReportRow<'a> {
+    pub(crate) fn kind(&self) -> &'static str {
+        match self {
+            Self::Owned(Conflict::Def(_)) | Self::Overlap(_) => "def",
+            Self::Owned(Conflict::Harmony(_)) => "harmony",
+        }
+    }
+
+    pub(crate) fn severity(&self) -> Severity {
+        match self {
+            Self::Owned(conflict) => conflict.severity(),
+            Self::Overlap(overlap) => overlap.severity(),
+        }
+    }
+
+    pub(crate) fn target(&self) -> (&str, &str) {
+        match self {
+            Self::Owned(Conflict::Def(conflict)) => {
+                (&conflict.target.def_type, &conflict.target.def_name)
+            }
+            Self::Owned(Conflict::Harmony(conflict)) => {
+                (&conflict.target.type_name, &conflict.target.method_name)
+            }
+            Self::Overlap(overlap) => overlap.target(),
+        }
+    }
+
+    pub(crate) fn mechanism_key(&self) -> Option<&'static str> {
+        match self {
+            Self::Owned(Conflict::Def(conflict)) => Some(match &conflict.mechanism {
+                crate::DefConflictMechanism::DirectReplacement { .. } => "direct_replacement",
+                crate::DefConflictMechanism::XPathOverlap { .. } => "x_path_overlap",
+                crate::DefConflictMechanism::XPathOnReplacedDef { .. } => "x_path_on_replaced_def",
+                crate::DefConflictMechanism::XPathSameDefNonOverlap { .. } => {
+                    "xpath_same_def_non_overlap"
+                }
+            }),
+            Self::Owned(Conflict::Harmony(_)) => None,
+            Self::Overlap(_) => Some("x_path_overlap"),
+        }
+    }
+
+    pub(crate) fn visit_involved_mods(&self, mut visitor: impl FnMut(&crate::ModSummary)) {
+        match self {
+            Self::Owned(Conflict::Def(conflict)) => {
+                for mod_summary in &conflict.mods {
+                    visitor(mod_summary);
+                }
+            }
+            Self::Owned(Conflict::Harmony(conflict)) => {
+                for patch in &conflict.patches {
+                    visitor(&patch.mod_summary);
+                }
+            }
+            Self::Overlap(overlap) => {
+                for mod_summary in overlap.mods() {
+                    visitor(mod_summary);
+                }
+            }
+        }
+    }
 }
 
 fn summarize<'a>(

@@ -79,9 +79,15 @@ pub fn parse_harmony_patches(dll_path: &Path) -> Result<Vec<DiscoveredPatch>, Ha
     let dll_name = dll_path
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or("unknown.dll")
-        .to_string();
+        .unwrap_or("unknown.dll");
 
+    Ok(extract_harmony_patches(&res, dll_name))
+}
+
+pub(crate) fn extract_harmony_patches(
+    res: &Resolution<'_>,
+    dll_name: &str,
+) -> Vec<DiscoveredPatch> {
     let mut patches = Vec::new();
 
     for (type_idx, typedef) in res.enumerate_type_definitions() {
@@ -94,7 +100,7 @@ pub fn parse_harmony_patches(dll_path: &Path) -> Result<Vec<DiscoveredPatch>, Ha
         let harmony_patch_attrs: Vec<_> = typedef
             .attributes
             .iter()
-            .filter(|a| is_attr_named(a, &res, HARMONY_PATCH))
+            .filter(|a| is_attr_named(a, res, HARMONY_PATCH))
             .collect();
 
         if harmony_patch_attrs.is_empty() {
@@ -110,7 +116,7 @@ pub fn parse_harmony_patches(dll_path: &Path) -> Result<Vec<DiscoveredPatch>, Ha
         for attr in &harmony_patch_attrs {
             merge_harmony_patch_args(
                 attr,
-                &res,
+                res,
                 &mut target_type,
                 &mut target_method,
                 &mut parameter_types,
@@ -121,7 +127,7 @@ pub fn parse_harmony_patches(dll_path: &Path) -> Result<Vec<DiscoveredPatch>, Ha
         let mut found_patch_methods = Vec::new();
 
         for (_method_idx, method) in res.enumerate_methods(type_idx) {
-            let kind = method_patch_kind(method, &res);
+            let kind = method_patch_kind(method, res);
             if let Some(patch_kind) = kind {
                 let returns_bool = method_returns_bool(method);
                 found_patch_methods.push((patch_kind, returns_bool));
@@ -148,7 +154,7 @@ pub fn parse_harmony_patches(dll_path: &Path) -> Result<Vec<DiscoveredPatch>, Ha
         }
 
         // Extract priority/ordering info from [HarmonyPriority], [HarmonyBefore], [HarmonyAfter]
-        let priority_info = extract_priority_info(typedef, &res);
+        let priority_info = extract_priority_info(typedef, res);
 
         // Create a DiscoveredPatch for each patch method
         for (patch_kind, returns_bool) in &found_patch_methods {
@@ -161,12 +167,12 @@ pub fn parse_harmony_patches(dll_path: &Path) -> Result<Vec<DiscoveredPatch>, Ha
                 before: priority_info.before.clone(),
                 after: priority_info.after.clone(),
                 returns_bool: *returns_bool,
-                dll_name: dll_name.clone(),
+                dll_name: dll_name.to_string(),
             });
         }
     }
 
-    Ok(patches)
+    patches
 }
 
 /// Get the fully qualified type name of an attribute's constructor.
